@@ -5,6 +5,12 @@
 //
 // Each result is {footprints, modules, outlines}: every footprint (or module) placed as {point, config}, and the
 // board edge, the pcb's outlines stacked.
+//
+// In a curved layout (points.zones.<zone>.curve, curve.js) a part goes into 3D with the key whose point it is placed
+// by (its point's meta.fold). A module or a footprint entry with fold: [x, y, z] goes by that move instead: x and y
+// in the layout's plane, z up, from where the assemblies' pcb fold puts a key's board (its top that far under the
+// key's plate). A board that lies flat in the case, under the keys, has its parts placed so: a controller, say, on
+// standoffs on the floor, an island of the pcb beside the keys' boards. A mirrored pcb's go the mirrored way (x).
 
 const m = require('makerjs')
 
@@ -12,6 +18,8 @@ const u = require('./utils')
 const a = require('./assert')
 const anchor = require('./anchor').parse
 const filter = require('./filter').parse
+
+const curve = require('./curve')
 
 const {normalizeWhat} = require('./kicad/fetcher')
 const {parsePcbContent} = require('./kicad/pcb_extractor')
@@ -25,6 +33,15 @@ const fromModule = (point, at) => {
         x: at.x + point.x * Math.cos(angle) - point.y * Math.sin(angle),
         y: -at.y + point.x * Math.sin(angle) + point.y * Math.cos(angle),
     }
+}
+
+// The point a part with fold: [x, y, z] is placed on: a copy of its point, folded by just that move
+const ownFold = (point, raw, name, units, mirrored) => {
+    if (raw === undefined) return point
+    const [x, y, z] = a.numarr(raw, name, 3)(units)
+    const moved = point.clone()
+    moved.meta.fold = curve.translation([mirrored ? -x : x, y, z])
+    return moved
 }
 
 // --- modules ---
@@ -55,6 +72,7 @@ const readModules = async (pcbConfig) => {
         modules[name] = {
             what: config.what,
             where: config.where,
+            fold: config.fold,
             asym: config.asym || 'both',
             footprints: moduleFootprints(config, boards[i]),
             segments: boards[i].module.segments,
@@ -66,7 +84,7 @@ const readModules = async (pcbConfig) => {
 
 // Each module at its one point, its footprints, tracks and vias moved along with it. A footprint that can't be placed
 // fails the run, or with errors (the tolerant mode) is noted there and left out.
-const placeModules = (pcbName, modules, points, units, errors) => {
+const placeModules = (pcbName, modules, points, units, errors, mirrored) => {
     const placed = {}
     for (const [name, module] of Object.entries(modules)) {
         const path = `pcbs.${pcbName}.modules.${name}`
@@ -74,7 +92,7 @@ const placeModules = (pcbName, modules, points, units, errors) => {
         if (where.length !== 1) {
             throw new Error(`Module '${name}' must have exactly one 'where' point (got ${where.length}).`)
         }
-        const at = where[0]
+        const at = ownFold(where[0], module.fold, `${path}.fold`, units, mirrored)
         const footprints = {}
         for (const [fpName, config] of Object.entries(module.footprints)) {
             u.attemptSync(errors, `${path}.footprints.${fpName}`, () => {
@@ -96,7 +114,7 @@ const placeModules = (pcbName, modules, points, units, errors) => {
 
 // A footprint entry on each of its where points (adjusted). Each point notes the footprint it carries, for the points'
 // metadata.
-const placeEntry = (name, config, path, points, units) => {
+const placeEntry = (name, config, path, points, units, mirrored) => {
     a.typeCheck(config, path, 'object')
     const where = filter(config.where, `${path}.where`, points, units)
     const adjust = start => anchor(config.adjust || {}, `${path}.adjust`, points, start)(units)
@@ -104,7 +122,7 @@ const placeEntry = (name, config, path, points, units) => {
     for (const w of where) {
         w.meta.footprints = w.meta.footprints || {}
         w.meta.footprints[name] = normalizeWhat(config.what)
-        const point = adjust(w.clone())
+        const point = ownFold(adjust(w.clone()), config.fold, `${path}.fold`, units, mirrored)
         // the entry's first placement takes its name, the others its name and their key's index (a point that is no
         // key, a footprint at a coordinate say, has none: its place in the entry's list then)
         const index = point.meta?.index ?? placed.length
@@ -116,12 +134,12 @@ const placeEntry = (name, config, path, points, units) => {
 
 // Every footprint entry placed, the first of a key kept. One that can't be placed fails the run, or with errors (the
 // tolerant mode) is noted there and left out.
-const placeFootprints = (pcbName, footprints, points, units, errors) => {
+const placeFootprints = (pcbName, footprints, points, units, errors, mirrored) => {
     const placed = {}
     for (const [name, config] of Object.entries(footprints)) {
         const path = `pcbs.${pcbName}.footprints.${name}`
         u.attemptSync(errors, path, () => {
-            for (const {key, entry} of placeEntry(name, config, path, points, units)) {
+            for (const {key, entry} of placeEntry(name, config, path, points, units, mirrored)) {
                 if (!(key in placed)) placed[key] = entry
             }
         })
@@ -175,8 +193,8 @@ exports.parse = async (results, points, units) => {
             const footprints = u.convertArrayFieldToObject(source, 'footprints') || {}
             const modules = await readModules(source)
             const pcb = pcbs[name] = {}
-            pcb.modules = placeModules(name, u.filterByAsym(modules, leaveOut), onPoints, units, results.errors)
-            pcb.footprints = placeFootprints(name, u.filterByAsym(footprints, leaveOut), onPoints, units, results.errors)
+            pcb.modules = placeModules(name, u.filterByAsym(modules, leaveOut), onPoints, units, results.errors, mirrored)
+            pcb.footprints = placeFootprints(name, u.filterByAsym(footprints, leaveOut), onPoints, units, results.errors, mirrored)
             if (mirrored) {
                 // the mirrored points carry the footprints placed on them, like the points they mirror
                 for (const [key, point] of Object.entries(mirror_points)) {

@@ -3,6 +3,7 @@ const u = require('./utils')
 const a = require('./assert')
 const prep = require('./prepare')
 const anchor_lib = require('./anchor')
+const curve_lib = require('./curve')
 
 
 // shared helpers
@@ -74,7 +75,7 @@ const fillNameByTemplate = (key, zone, zoneName, col, colName, row, units) => {
     });
 };
 
-const renderZone = (zoneName, zone, zoneAnchor, globalKey, units, totalCnt) => {
+const renderZone = (zoneName, zone, zoneAnchor, globalKey, units, totalCnt, curve) => {
     const cols = ensureObject(zone.columns, `points.zones.${zoneName}.columns`);
     // a zone without columns is one column, as without rows it is one row: a single key
     if (!Object.keys(cols).length) cols.default = {};
@@ -85,9 +86,12 @@ const renderZone = (zoneName, zone, zoneAnchor, globalKey, units, totalCnt) => {
     const rotations = [{ angle: zoneAnchor.r, origin: zoneAnchor.p }];
     zoneAnchor.r = 0; // Clear rotation
 
+    // for a curved zone: each column's home anchor and keys, for its folds (curve.js)
+    const curveCols = [];
     let firstCol = true;
     Object.entries(cols).forEach(([colName, col]) => {
         col = ensureObject(col, `points.zones.${zoneName}.columns.${colName}`);
+        const colCurve = col.curve === undefined ? {} : curve_lib.checkColumn(col.curve, `points.zones.${zoneName}.columns.${colName}.curve`);
         if (col.rows !== undefined) col.rows = ensureRows(col.rows, `points.zones.${zoneName}.columns.${colName}.rows`);
         const combinedRows = combineRows(zoneRows, col.rows);
         const keys = Object.keys(combinedRows).map(row => {
@@ -121,7 +125,13 @@ const renderZone = (zoneName, zone, zoneAnchor, globalKey, units, totalCnt) => {
             runningAnchor.rotate(r.angle, r.origin)
         );
 
+        const homeRow = colCurve.home ?? (curve || {}).home;
+        const curveCol = {name: colName, curve: colCurve, spread: keys[0].spread, keys: []};
         keys.forEach(key => {
+            if (curve && (key.row === homeRow || !curveCol.home)) {
+                curveCol.home = {p: runningAnchor.p, r: runningAnchor.r};
+                curveCol.pitch = key.padding;
+            }
             let point = runningAnchor.clone();
             point.r += key.orient;
             point.shift(key.shift);
@@ -131,12 +141,18 @@ const renderZone = (zoneName, zone, zoneAnchor, globalKey, units, totalCnt) => {
 
             points[key.name] = point;
             point.meta = key;
+            curveCol.keys.push({name: key.name, p: point.p});
 
             runningAnchor.shift([0, key.padding])
 
         });
+        curveCols.push(curveCol);
         firstCol = false;
     });
+    if (curve) {
+        const folds = curve_lib.zoneFolds(zoneName, curve, curveCols, units);
+        for (const [name, fold] of Object.entries(folds)) points[name].meta.fold = fold;
+    }
     const sortedKeys = Object.keys(points).sort();
 
     sortedKeys.forEach((key, index) => {
@@ -164,6 +180,7 @@ const perform_mirror = exports._perform_mirror = (point, axis) => {
     point.meta.mirrored = false
     if (point.meta.asym == 'source') return ['', null]
     const mp = point.clone().mirror(axis)
+    if (mp.meta.fold) mp.meta.fold = curve_lib.conjugate(mp.meta.fold, curve_lib.mirror(axis))
     const mirrored_name = `mirror_${point.meta.name}`
     mp.meta = prep.extend(mp.meta, mp.meta.mirror || {})
     mp.meta.name = mirrored_name
@@ -239,12 +256,14 @@ exports.parse = (config, units) => {
         const anchor = anchor_lib.parse(zone.anchor || {}, `points.zones.${zone_name}.anchor`, points)(units)
         const rotate = a.sane(zone.rotate || 0, `points.zones.${zone_name}.rotate`, 'number')(units)
         const mirror = zone.mirror
+        const curve = zone.curve === undefined ? undefined : curve_lib.check(zone.curve, `points.zones.${zone_name}.curve`)
         delete zone.anchor
         delete zone.rotate
         delete zone.mirror
+        delete zone.curve
 
         // creating new points
-        let new_points = renderZone(zone_name, zone, anchor, global_key, units, totalKeyNumber)
+        let new_points = renderZone(zone_name, zone, anchor, global_key, units, totalKeyNumber, curve)
         totalKeyNumber += Object.keys(new_points).length;
 
         // simplifying the names in individual point "zones" and single-key columns
@@ -268,6 +287,7 @@ exports.parse = (config, units) => {
             // per-zone rotation
             if (rotate) {
                 new_point.rotate(rotate)
+                if (new_point.meta.fold) new_point.meta.fold = curve_lib.conjugate(new_point.meta.fold, curve_lib.rotation([0, 0, 1], rotate))
             }
         }
 
@@ -292,6 +312,9 @@ exports.parse = (config, units) => {
     for (const point of Object.values(points)) {
         if (global_rotate) {
             point.rotate(global_rotate)
+            // Point.rotate turns a mirrored point the other way
+            const turned = point.meta.mirrored ? -global_rotate : global_rotate
+            if (point.meta.fold) point.meta.fold = curve_lib.conjugate(point.meta.fold, curve_lib.rotation([0, 0, 1], turned))
         }
     }
 

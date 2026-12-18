@@ -87,6 +87,16 @@ exports.grow = (wasm, model, by) => {
     return {models: Object.fromEntries(polygons.map((points, i) => [`grown${i}`, new m.models.ConnectTheDots(true, points.map(([x, y]) => [x, y]))]))}
 }
 
+// the separate regions of a makerjs model's filled area (each a CrossSection, the caller's to delete), none when it
+// encloses no area
+exports.regions = (wasm, model) => {
+    const section = crossSection(wasm, model)
+    if (!section) return []
+    const parts = section.decompose()
+    section.delete()
+    return parts
+}
+
 // a makerjs model extruded from z = 0 to z = height, or null when it encloses no area
 exports.extrude = (wasm, model, height) => {
     const section = crossSection(wasm, model)

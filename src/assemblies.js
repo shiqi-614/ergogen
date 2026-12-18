@@ -10,6 +10,9 @@
 //         name: ergo_cai_right
 //         top: right_gap                        # its top level with that part's top; or `on: <part>`, lying on
 //                                               # it; or `z: <height>` of its bottom. `shift` moves it up or down
+//                                               # fold: <z> (a curved layout's, see curve.js): every footprint
+//                                               # goes with its key, the board's top z under the key's plate top
+//                                               # (MX: -5), as single-key boards; the board itself is not shown
 //       parts:                                  # other 3D models, e.g. a module board on standoffs
 //         - name: e-paper
 //           model: "${ERGOCAI_MODULES}/e-paper/2.13inch/2.13inch.glb"   # a model path, as footprints name them
@@ -23,10 +26,13 @@
 //
 // Each result is {pcb, layers: [{name, z, height}], parts: [{name, model, x, y, r, z}]}, z being a bottom's height,
 // and pcb null or {name, z, thickness, shift, top, on}: how it was placed, for a host that moves it and writes the
-// config back. A case part's height is the top of its solid, which cases.js extrudes up from z = 0.
+// config back. A folded pcb has fold (its z) and folds: [{x, y, fold}], each footprint's place in the flat layout and
+// its key's fold, for the host to find its footprints by. A case part's height is the top of its solid, which cases.js
+// extrudes up from z = 0.
 const a = require('./assert')
 const u = require('./utils')
 const anchor = require('./anchor').parse
+const curve = require('./curve')
 
 // the preview board's thickness (kicad/preview_pcb.js)
 const PCB_THICKNESS = 1.6
@@ -62,10 +68,17 @@ const parseStack = (stack, name, cases, units) => {
 const parsePcb = (raw, name, layers, pcbs, units) => {
     const pcb = a.type(raw)() === 'string' ? {name: raw} : raw
     a.sane(pcb, name, 'object')()
-    a.unexpected(pcb, name, ['name', 'top', 'on', 'z', 'shift'])
+    a.unexpected(pcb, name, ['name', 'top', 'on', 'z', 'shift', 'fold'])
     const pcb_name = a.in(pcb.name, `${name}.name`, Object.keys(pcbs))
-    const placing = ['top', 'on', 'z'].filter(key => pcb[key] !== undefined)
-    a.assert(placing.length <= 1, `Field "${name}" can only have one of top, on and z!`)
+    const placing = ['top', 'on', 'z', 'fold'].filter(key => pcb[key] !== undefined)
+    a.assert(placing.length <= 1, `Field "${name}" can only have one of top, on, z and fold!`)
+    if (pcb.fold !== undefined) {
+        const depth = a.sane(pcb.fold, `${name}.fold`, 'number')(units)
+        const footprints = [...Object.values(pcbs[pcb_name].footprints || {}),
+            ...Object.values(pcbs[pcb_name].modules || {}).flatMap(m => Object.values(m.footprints || {}))]
+        const folds = footprints.map(({point}) => ({x: point.x, y: point.y, fold: curve.foldOf(point)}))
+        return {name: pcb_name, z: 0, thickness: PCB_THICKNESS, shift: 0, top: null, on: null, fold: depth, folds}
+    }
     const layer = key => {
         const part = a.in(pcb[key], `${name}.${key}`, layers.map(l => l.name))
         return layers.find(l => l.name === part)
