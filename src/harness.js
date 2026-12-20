@@ -126,6 +126,11 @@ const route = (at, pins, from = 'end') => {
     return options.map((row, i) => ({order: row[of[i]].order, pin: of[i], board: row[of[i]].board, lead: row[of[i]].lead}))
 }
 
+// A connector's pins: its numbered pads, one each, in order (a pad without a number, such as KiCad's mounting pads
+// "MP", is not a pin)
+const pinsOf = pads => Object.values(pads.reduce((byNum, pad) => ({...byNum, [pad.num]: byNum[pad.num] || pad}), {}))
+    .filter(pad => /^\d+$/.test(pad.num)).sort((p, q) => num(p.num) - num(q.num))
+
 // One pcb's harness. results: ergogen's (debug) results, the cases skipped or not; spec as above.
 const harness = exports.harness = (results, pcbName, spec = {}) => {
     const pcb = results.pcbs[pcbName]
@@ -189,8 +194,7 @@ const harness = exports.harness = (results, pcbName, spec = {}) => {
         const f = footprints.find(g => g.ref === connector)
         if (!f) throw new Error(`harness: no footprint "${connector}" on pcb "${pcbName}"`)
         const exit = (spec.exit || {})[connector]
-        const pins = Object.values(f.pads.reduce((byNum, pad) => ({...byNum, [pad.num]: byNum[pad.num] || pad}), {}))
-            .filter(pad => pad.num).sort((p, q) => num(p.num) - num(q.num))
+        const pins = pinsOf(f.pads)
         const pinAt = pins.map(pad => {
             if (!exit) return padAt(f, pad)
             const [lx, ly] = [pad.at[0], pad.at[1]]
@@ -226,7 +230,7 @@ const harness = exports.harness = (results, pcbName, spec = {}) => {
     return out
 }
 
-exports._internals = {shortestPath, assign, route}
+exports._internals = {shortestPath, assign, route, pinsOf}
 
 // the tables, as Markdown
 const f0 = v => v.toFixed(0), f1 = v => v.toFixed(1)

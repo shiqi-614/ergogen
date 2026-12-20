@@ -1,4 +1,4 @@
-const {_internals: {shortestPath, assign, route}} = require('../../src/harness')
+const {_internals: {shortestPath, assign, route, pinsOf}} = require('../../src/harness')
 
 // the same "random" numbers every run
 const random = (seed => () => (seed = (seed * 16807) % 2147483647) / 2147483647)(42)
@@ -74,5 +74,11 @@ describe('Harness', function() {
 
     it('refuses a lead_from it does not know', function() {
         (() => route([[[0, 0, 0]]], [[1, 0, 0]], 'middle')).should.throw('lead_from "middle"')
+    })
+
+    it('takes a connector\'s numbered pads as its pins, one each, in order, and not its mounting pads', function() {
+        // a side-entry SMD socket's two mounting pads (KiCad's "MP"), a pin of two pads, a pad with no number
+        const pads = ['2', 'MP', '1', '', '1', 'MP', '10'].map((num, i) => ({num, i}))
+        pinsOf(pads).map(p => [p.num, p.i]).should.deep.equal([['1', 2], ['2', 0], ['10', 6]])
     })
 })
