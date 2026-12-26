@@ -10,6 +10,10 @@
 // keep clear of what hangs under a tilted plate, its board and the switch's socket), then straight down to z = floor.
 // A key can have its own `out` and `drop` (points: key.shell) for the walls along its plate's edges: 0 out takes them
 // straight down from the edge, for a plate with nothing under it past its opening.
+// Walls that come closer to each other than twice `close`, seen from above, are joined (0, the default, for none):
+// the outline closed by `close` (grown by it and shrunk back), and each piece that adds filled from the floor up, as
+// high as the walls beside it. Where two keys' walls stand at different outs side by side (a key's own beside the
+// case's), the stretch between them can leave such a slit.
 const curve = require('./curve')
 
 const EPS = 1e-6
@@ -194,7 +198,8 @@ const wallSolids = (wasm, plates, region, gaps, options) => {
     return solids
 }
 
-// keys: [{name, point, walls}] (walls: the key's own {out, drop}, or none), options: {plate, web, wall, out, drop, floor}
+// keys: [{name, point, walls}] (walls: the key's own {out, drop}, or none), options: {plate, web, wall, out, drop, floor,
+// close}
 exports.build = (wasm, keys, options) => {
     const plates = keys.map(({name, point, walls}) => plateOf(name, point, walls))
     const {region, gaps} = regions(wasm, plates, options.web)
@@ -207,7 +212,46 @@ exports.build = (wasm, keys, options) => {
     gaps.delete()
     const united = wasm.Manifold.union(solids)
     solids.forEach(s => s.delete())
-    return withoutSpecks(wasm, united)
+    const clean = withoutSpecks(wasm, united)
+    return options.close > 0 ? closeGaps(wasm, clean, options.close) : clean
+}
+
+// The gaps between walls narrower than twice close, seen from above, filled: each piece the closed outline adds, from
+// under the shell to over it, cut out of the hull of the shell within JOIN of it (the walls on its sides, as high as
+// they go), OVERLAP into them
+const closeGaps = (wasm, solid, close) => {
+    const print = exports.footprint(wasm, solid)
+    if (!print) return solid
+    const {section} = print
+    const grown = section.offset(close, 'Round', 2, 32)
+    const closed = grown.offset(-close, 'Round', 2, 32)
+    const added = closed.subtract(section)
+    const {min, max} = solid.boundingBox()
+    const column = (piece, by) => {
+        const around = piece.offset(by, 'Round', 2, 32)
+        const prism = around.extrude(max[2] - min[2] + 2)
+        const placed = prism.translate([0, 0, min[2] - 1])
+        around.delete()
+        prism.delete()
+        return placed
+    }
+    const fills = []
+    for (const piece of added.decompose()) {
+        if (piece.area() > EPS) {
+            const around = column(piece, JOIN), beside = solid.intersect(around), hull = beside.hull()
+            const inside = column(piece, OVERLAP), fill = hull.intersect(inside)
+            if (fill.isEmpty()) fill.delete()
+            else fills.push(fill)
+            for (const m of [around, beside, hull, inside]) m.delete()
+        }
+        piece.delete()
+    }
+    for (const s of [section, grown, closed, added]) s.delete()
+    if (!fills.length) return solid
+    const joined = wasm.Manifold.union([solid, ...fills])
+    fills.forEach(f => f.delete())
+    solid.delete()
+    return joined
 }
 
 // A union of many pieces can leave specks of no volume beside it (corners of pieces that only just meet), and slivers

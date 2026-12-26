@@ -13,7 +13,8 @@
 //                     plate (thickness, 3), web (gaps up to twice this are bridged, 4), wall (thickness, 2.5; 0 for
 //                     none), out and drop (how far out and down from the plates' edges, square to the plates, the
 //                     walls go straight down, 4 and 10; a key's own, points: key.shell: {out, drop}, for the walls
-//                     along its plate), floor (the walls' bottom, z = 0)
+//                     along its plate), floor (the walls' bottom, z = 0), close (walls closer than twice this, seen
+//                     from above, joined from the floor up; 0)
 //   - what: floor     a plate under the case its name names (one made before; a mirrored case takes the case
 //                     mirrored from that), its outline seen from above filled (an opening at the bottom of a wall
 //                     is bridged): thickness (3), inset (0)
@@ -85,12 +86,13 @@ const allFootprints = previews => {
 const readPart = (part, qname, outlines, solids, units) => {
     if (a.type(part)() === 'string') part = o.operation(part, {outline: Object.keys(outlines), case: Object.keys(solids)}, ['case', 'outline'])
     a.unexpected(part, qname, ['what', 'name', 'extrude', 'shift', 'rotate', 'operation', 'expand', 'layers', 'side', 'cut', 'asym',
-        'fold', 'upright', 'plate', 'web', 'wall', 'out', 'drop', 'floor', 'thickness', 'inset'])
+        'fold', 'upright', 'plate', 'web', 'wall', 'out', 'drop', 'floor', 'close', 'thickness', 'inset'])
     const what = a.in(part.what || 'outline', `${qname}.what`, ['outline', 'case', 'pcb', 'shell', 'floor'])
     const allowed = {
-        outline: ['fold', 'upright'], pcb: ['fold'], case: [], shell: ['plate', 'web', 'wall', 'out', 'drop', 'floor'], floor: ['thickness', 'inset'],
+        outline: ['fold', 'upright'], pcb: ['fold'], case: [], shell: ['plate', 'web', 'wall', 'out', 'drop', 'floor', 'close'],
+        floor: ['thickness', 'inset'],
     }[what]
-    for (const key of ['fold', 'upright', 'plate', 'web', 'wall', 'out', 'drop', 'floor', 'thickness', 'inset']) {
+    for (const key of ['fold', 'upright', 'plate', 'web', 'wall', 'out', 'drop', 'floor', 'close', 'thickness', 'inset']) {
         a.assert(part[key] === undefined || allowed.includes(key), `Field "${qname}.${key}" is not for a part that is what: ${what}!`)
     }
     if (what === 'pcb' && part.fold !== undefined) a.sane(part.fold, `${qname}.fold`, 'boolean')()
@@ -317,7 +319,8 @@ const buildCase = async (wasm, caseName, caseConfig, mirrored, sources, solids, 
         } else if (part.what === 'shell') {
             const pattern = a.sane(part.raw.name, `${qname}.name`, 'string')()
             const num = (key, fallback) => a.sane(part.raw[key] ?? fallback, `${qname}.${key}`, 'number')(units)
-            const options = {plate: num('plate', 3), web: num('web', 4), wall: num('wall', 2.5), out: num('out', 4), drop: num('drop', 10), floor: num('floor', 0)}
+            const options = {plate: num('plate', 3), web: num('web', 4), wall: num('wall', 2.5), out: num('out', 4), drop: num('drop', 10), floor: num('floor', 0),
+                close: num('close', 0)}
             // the keys of this half, by their names on the source half
             const pool = {}
             for (const [pname, point] of Object.entries(sources.points)) {

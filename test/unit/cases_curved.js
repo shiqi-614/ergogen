@@ -170,6 +170,28 @@ describe('Cases, curved', function() {
         await ergogen.process(own, true).should.be.rejectedWith(/Unexpected key "wall" within field "points.matrix_a_r0.shell"/)
     })
 
+    it('joins walls closer than twice close, seen from above, from the floor up as high as they stand (close)', async function() {
+        // two level keys 30 apart: their plates 12 apart, past the web's reach (twice 4), their walls' faces 1.8 apart
+        const two = close => ({
+            points: {zones: {matrix: {columns: {a: {}, b: {key: {spread: 30}}}, rows: {r0: {}}, curve: {z: 20}}}},
+            cases: {right: [{...shell, close}], right_floor: [{what: 'floor', name: 'right'}]},
+        })
+        const results = []
+        for (const close of [0, 0.85, 1.25]) results.push(await ergogen.process(two(close), true))
+        const [apart, near, joined] = results.map(r => solidOf(wasm, r.cases.right.stl))
+        apart.decompose().length.should.equal(2)
+        near.decompose().length.should.equal(2)
+        joined.decompose().length.should.equal(1)
+        // the walls' faces stand straight up to 12 (out 3 and down 8 from the plates' tops at 20): filled up to there,
+        // the two rings one there; over it, where the walls lean away from each other, apart
+        apart.slice(6).toPolygons().length.should.equal(4)
+        joined.slice(6).toPolygons().length.should.equal(3)
+        joined.slice(16).toPolygons().length.should.equal(4)
+        ;(joined.volume() - apart.volume()).should.be.within(1.8 * 28 * 11, 1.8 * 32 * 13)
+        // and the floor under it is one plate
+        results.map(r => solidOf(wasm, r.cases.right_floor.stl).decompose().length).should.deep.equal([2, 2, 1])
+    })
+
     it('says what a folded part cannot take', async function() {
         const results = await ergogen.process(config({right: [shell, {what: 'outline', name: 'keys', fold: true, rotate: [0, 0, 5], extrude: 1}]}), true, () => {}, {tolerant: true})
         Object.values(results.errors).join(' ').should.match(/rotate/)
