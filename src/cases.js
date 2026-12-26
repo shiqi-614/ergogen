@@ -12,7 +12,8 @@
 //                     their mirror_ ones), the web between them and the walls down to the floor (shell.js):
 //                     plate (thickness, 3), web (gaps up to twice this are bridged, 4), wall (thickness, 2.5; 0 for
 //                     none), out and drop (how far out and down from the plates' edges, square to the plates, the
-//                     walls go straight down, 4 and 10), floor (the walls' bottom, z = 0)
+//                     walls go straight down, 4 and 10; a key's own, points: key.shell: {out, drop}, for the walls
+//                     along its plate), floor (the walls' bottom, z = 0)
 //   - what: floor     a plate under the case its name names (one made before; a mirrored case takes the case
 //                     mirrored from that), its outline seen from above filled (an opening at the bottom of a wall
 //                     is bridged): thickness (3), inset (0)
@@ -325,7 +326,17 @@ const buildCase = async (wasm, caseName, caseConfig, mirrored, sources, solids, 
             }
             const picked = matching(pool, pattern)
             a.assert(picked.length > 0, `Field "${qname}.name" did not match any point!`)
-            solid = shell_lib.build(wasm, picked.map(({value}) => value), options)
+            // a key's own out and drop (key.shell), for the walls along its plate
+            const keys = picked.map(({value}) => {
+                const own = value.point.meta.shell
+                if (own === undefined) return value
+                const where = `points.${value.name}.shell`
+                a.unexpected(own, where, ['out', 'drop'])
+                const walls = {}
+                for (const [key, v] of Object.entries(own)) walls[key] = a.sane(v, `${where}.${key}`, 'number')(units)
+                return {...value, walls}
+            })
+            solid = shell_lib.build(wasm, keys, options)
             made.push({part: partName, what: part.what, name: pattern, operation: part.operation, extrude: null, expand: 0,
                 shift: part.shift, rotate: part.rotate, matched: picked.length, outline: null})
         } else if (part.what === 'floor') {

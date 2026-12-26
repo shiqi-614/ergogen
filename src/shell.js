@@ -8,6 +8,8 @@
 // The walls go round the outside of the grown and shrunk region: from each stretch of its edge, `wall` thick, out
 // `out` and down `drop` from the plate's edge, square to the plate (in its key's frame, as Dactyl's walls are: so they
 // keep clear of what hangs under a tilted plate, its board and the switch's socket), then straight down to z = floor.
+// A key can have its own `out` and `drop` (points: key.shell) for the walls along its plate's edges: 0 out takes them
+// straight down from the edge, for a plate with nothing under it past its opening.
 const curve = require('./curve')
 
 const EPS = 1e-6
@@ -19,7 +21,7 @@ const JOIN = 0.1
 const MITER = 2
 
 // a key's plate rectangle in the flat layout: its corners counter-clockwise, and to tell how far a point is from it
-const plateOf = (name, point) => {
+const plateOf = (name, point, walls = {}) => {
     const w = point.meta.width, h = point.meta.height
     const r = point.r * Math.PI / 180, c = Math.cos(r), s = Math.sin(r)
     const toFlat = ([x, y]) => [point.x + x * c - y * s, point.y + x * s + y * c]
@@ -30,7 +32,7 @@ const plateOf = (name, point) => {
         const lx = dx * c + dy * s, ly = -dx * s + dy * c
         return Math.hypot(Math.max(0, Math.abs(lx) - w / 2), Math.max(0, Math.abs(ly) - h / 2))
     }
-    return {name, point, w, h, corners, distance, fold: curve.foldOf(point), frame: curve.frame(point)}
+    return {name, point, w, h, corners, distance, fold: curve.foldOf(point), frame: curve.frame(point), walls}
 }
 
 // The key a flat point goes with: the plate it is on, or else the nearest
@@ -141,7 +143,7 @@ const withPointsOn = (loop, others) => {
 
 // The walls round the region's outside
 const wallSolids = (wasm, plates, region, gaps, options) => {
-    const {plate: thickness, wall, out, drop, floor} = options
+    const {plate: thickness, wall, floor} = options
     const gapPoints = gaps.toPolygons().flat()
     const solids = []
     // the region's outside edges: its counter-clockwise loops (the clockwise ones are holes in it)
@@ -160,6 +162,7 @@ const wallSolids = (wasm, plates, region, gaps, options) => {
         // where it starts going straight down (inside and out: out and drop from the plate's top edge) and that on
         // the floor; and those two a little up into the lip, where the foot starts, so that the two overlap
         const post = (p, owner, n) => {
+            const {out, drop} = {...options, ...owner.walls}
             const at = (d, depth) => lift(owner, [p[0] + n[0] * d, p[1] + n[1] * d], depth)
             const top = at(0, -OVERLAP), bottom = at(0, thickness + OVERLAP), upper = at(wall, -OVERLAP)
             const inner = at(out, drop), outer = at(out + wall, drop)
@@ -191,9 +194,9 @@ const wallSolids = (wasm, plates, region, gaps, options) => {
     return solids
 }
 
-// keys: [{name, point}], options: {plate, web, wall, out, drop, floor}
+// keys: [{name, point, walls}] (walls: the key's own {out, drop}, or none), options: {plate, web, wall, out, drop, floor}
 exports.build = (wasm, keys, options) => {
-    const plates = keys.map(({name, point}) => plateOf(name, point))
+    const plates = keys.map(({name, point, walls}) => plateOf(name, point, walls))
     const {region, gaps} = regions(wasm, plates, options.web)
     const solids = [
         ...plateSolids(wasm, plates, options.plate),

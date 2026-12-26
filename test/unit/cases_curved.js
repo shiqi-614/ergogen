@@ -154,6 +154,22 @@ describe('Cases, curved', function() {
         l.max[2].should.be.closeTo(r.max[2], 1e-3)
     })
 
+    it('takes a key\'s own out and drop for the walls along its plate (key.shell)', async function() {
+        const own = config({right: [shell]})
+        own.points.zones.matrix.columns.a = {key: {shell: {out: 0}}}
+        const results = await ergogen.process(own, true)
+        ;(results.errors || {}).should.deep.equal({})
+        const [plain, tight] = [(await made({right: [shell]})).cases.right.stl, results.cases.right.stl].map(stl => solidOf(wasm, stl))
+        tight.decompose().length.should.equal(1)
+        const [p, t] = [plain.boundingBox(), tight.boundingBox()]
+        // column a's outer wall straight down from its plates' edge, out 0 instead of 3; column b's as it was
+        ;(t.min[0] - p.min[0]).should.be.within(2, 3.5)
+        t.max[0].should.be.closeTo(p.max[0], 1e-3)
+        t.min[2].should.be.closeTo(0, 1e-3)
+        own.points.zones.matrix.columns.a = {key: {shell: {wall: 1}}}
+        await ergogen.process(own, true).should.be.rejectedWith(/Unexpected key "wall" within field "points.matrix_a_r0.shell"/)
+    })
+
     it('says what a folded part cannot take', async function() {
         const results = await ergogen.process(config({right: [shell, {what: 'outline', name: 'keys', fold: true, rotate: [0, 0, 5], extrude: 1}]}), true, () => {}, {tolerant: true})
         Object.values(results.errors).join(' ').should.match(/rotate/)
