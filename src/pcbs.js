@@ -4,7 +4,9 @@
 // (pcbs_preview.js, and kicadgen for the real project).
 //
 // Each result is {footprints, modules, outlines}: every footprint (or module) placed as {point, config}, and the
-// board edge, the pcb's outlines stacked.
+// board edge, the pcb's outlines stacked. A footprint entry with nets: {<pad number>: <net>} puts its pads on those
+// nets (placed as {point, config, nets}, each name for that point: see padNets), for the footprints KicadGen leaves out
+// of the schematic, which otherwise have no nets: a contact the matrix's wires are pressed into, a cable's socket, say.
 //
 // In a curved layout (points.zones.<zone>.curve, curve.js) a part goes into 3D with the key whose point it is placed
 // by (its point's meta.fold). A module or a footprint entry with fold: [x, y, z] goes by that move instead: x and y
@@ -112,10 +114,35 @@ const placeModules = (pcbName, modules, points, units, errors, mirrored) => {
 
 // --- footprints ---
 
+// KicadGen's schematic has a switch and a diode per key (the entries named key..., diode...): their pads' nets come
+// from the matrix, so nets: is for the other footprints
+const SCHEMATIC_PARTS = /^(key|diode)/
+
+// A footprint entry's nets on one point: {pad number: net}, each name a template ({{...}}) over the point's metadata,
+// where {{row_net}} and {{column_net}} are the key's matrix nets as KicadGen's schematic has them (row_net / column_net
+// if the config sets them, else the row's / column's name). A name that comes out empty is an error.
+const padNets = (raw, point, path) => {
+    if (raw === undefined) return undefined
+    a.assert(a.type(raw)() === 'object', `Field "${path}" should be an object of pad numbers and nets!`)
+    const meta = point.meta || {}
+    const vals = {...meta, row_net: 'row_net' in meta ? meta.row_net : meta.row_name,
+        column_net: 'column_net' in meta ? meta.column_net : meta.column_name}
+    const nets = {}
+    for (const [pad, name] of Object.entries(raw)) {
+        a.assert(['string', 'number'].includes(typeof name), `Field "${path}.${pad}" should be a net's name!`)
+        const net = u.template(String(name), vals)
+        a.assert(net.length > 0, `Field "${path}.${pad}" ("${name}") names no net on point "${meta.name}"!`)
+        nets[String(pad)] = net
+    }
+    return nets
+}
+
 // A footprint entry on each of its where points (adjusted). Each point notes the footprint it carries, for the points'
 // metadata.
 const placeEntry = (name, config, path, points, units, mirrored) => {
     a.typeCheck(config, path, 'object')
+    a.assert(config.nets === undefined || !SCHEMATIC_PARTS.test(name),
+        `Field "${path}.nets": a switch's and a diode's pads take their nets from the matrix!`)
     const where = filter(config.where, `${path}.where`, points, units)
     const adjust = start => anchor(config.adjust || {}, `${path}.adjust`, points, start)(units)
     const placed = []
@@ -127,7 +154,8 @@ const placeEntry = (name, config, path, points, units, mirrored) => {
         // key, a footprint at a coordinate say, has none: its place in the entry's list then)
         const index = point.meta?.index ?? placed.length
         const key = placed.some(p => p.key === name) ? `${name}_${index}` : name
-        placed.push({key, entry: {point, config}})
+        const nets = padNets(config.nets, point, `${path}.nets`)
+        placed.push({key, entry: nets ? {point, config, nets} : {point, config}})
     }
     return placed
 }
@@ -210,3 +238,5 @@ exports.parse = async (results, points, units) => {
     }
     return pcbs
 }
+
+exports._internals = {padNets, placeEntry}

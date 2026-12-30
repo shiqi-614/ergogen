@@ -108,12 +108,15 @@ const hidePrivate = results => {
 // what the units, points, outlines and pcbs show, "_" ones left out but in debug mode
 const processBasic = async (...args) => hidePrivate(await basic(...args))
 
-// A pcb's points for kicadgen, which draws the keys' matrix from them: the ones its footprints are placed on. Every
-// unmirrored point went to each unmirrored pcb, and a split whose halves are two zones (RowStaggerSplit) names their
-// rows and columns alike: both halves' keys in one schematic were the same matrix position twice, and kicadgen
-// stopped. A pcb with no footprint on a point gets them all, as before.
+// A pcb's points for kicadgen, which draws the keys' matrix from them, a switch and a diode on each: the ones its
+// switches (the footprints named key..., as kicadgen picks them) are placed on. Every unmirrored point went to each
+// unmirrored pcb, and a split whose halves are two zones (RowStaggerSplit) names their rows and columns alike: both
+// halves' keys in one schematic were the same matrix position twice, and kicadgen stopped. A point that carries other
+// footprints only (Curved's pogo seat's socket, placed from the stick's point) is no key either: kicadgen found no
+// switch for it and stopped. A pcb with no switch on a point gets them all, as before.
 const pcbPoints = (points, pcb) => {
-    const used = new Set(Object.values(pcb?.footprints || {}).map(f => f.point?.meta?.name).filter(Boolean))
+    const used = new Set(Object.entries(pcb?.footprints || {}).filter(([key]) => key.startsWith('key'))
+        .map(([, f]) => f.point?.meta?.name).filter(Boolean))
     const own = Object.fromEntries(Object.entries(points).filter(([name]) => used.has(name)))
     return Object.keys(own).length ? own : points
 }

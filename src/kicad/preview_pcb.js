@@ -1,7 +1,7 @@
 // A KiCad 9 board for previewing a pcb (e.g. in KiCanvas) before KiCad is involved: every library
 // footprint is placed the way ergo-kbplacer places it (place_footprint.js) and carries the reference it gets on the
-// real board, its pads on the nets KicadGen's schematic gives them; module boards bring their tracks and vias; the
-// board edge is the pcb's outlines.
+// real board, its pads on the nets KicadGen's schematic gives them (or, for a footprint outside it, the nets its
+// entry's nets: names); module boards bring their tracks and vias; the board edge is the pcb's outlines.
 const m = require('makerjs')
 const { parse, serialize, head, str, child } = require('./sexpr')
 const { num, placeFootprint, placeholder } = require('./place_footprint')
@@ -86,6 +86,10 @@ const matrixPins = (prefix, meta) => {
         : {'1': [{name: column, pinfunction: 'K', pintype: 'passive'}], '2': [{name: link, pinfunction: 'A', pintype: 'passive'}]}
 }
 
+// A footprint outside the schematic: its pads on the nets its entry names (pcbs.js padNets), as KicadGen puts them
+const entryPins = (nets) => nets && Object.fromEntries(Object.entries(nets).map(([number, name]) =>
+    [number, [{name, pinfunction: '', pintype: 'passive'}]]))
+
 // KicadGen/kbplacer use "<lib dir>:<name>", e.g. ErgoCai.pretty:R_0603_1608Metric
 const footprintName = (what) => {
     const file = normalizeWhat(what)?.github?.file || String(what)
@@ -106,7 +110,7 @@ const collectParts = (pcb) => {
         const r = role(key)
         if (r && last[`${r[0]}|${fp.point.meta.name}`] !== key) continue
         parts.push({what: fp.config.what, point: fp.point, side: fp.config.side,
-            reference: r ? r[1] + fp.point.meta.index : key, pins: r && matrixPins(r[1], fp.point.meta)})
+            reference: r ? r[1] + fp.point.meta.index : key, pins: r ? matrixPins(r[1], fp.point.meta) : entryPins(fp.nets)})
     }
     for (const [module, mod] of Object.entries(pcb.modules || {})) {
         for (const [reference, fp] of Object.entries(mod.footprints || {})) {
@@ -248,3 +252,4 @@ exports.build = async (pcb) => {
 }
 
 exports.placeFootprint = placeFootprint
+exports._internals = {collectParts}
