@@ -1,4 +1,5 @@
-const {_internals: {shortestPath, assign, route, pinsOf}} = require('../../src/harness')
+const m = require('makerjs')
+const {harness, _internals: {shortestPath, assign, route, pinsOf, pinRule}} = require('../../src/harness')
 
 // the same "random" numbers every run
 const random = (seed => () => (seed = (seed * 16807) % 2147483647) / 2147483647)(42)
@@ -80,5 +81,48 @@ describe('Harness', function() {
         // a side-entry SMD socket's two mounting pads (KiCad's "MP"), a pin of two pads, a pad with no number
         const pads = ['2', 'MP', '1', '', '1', 'MP', '10'].map((num, i) => ({num, i}))
         pinsOf(pads).map(p => [p.num, p.i]).should.deep.equal([['1', 2], ['2', 0], ['10', 6]])
+    })
+
+    it('keeps a line to the pin on its net, and the other lines to the pins on none', function() {
+        const pins = [{num: '1'}, {num: '2', net: 'row1'}, {num: '3', net: 'GND'}, {num: '4'}]
+        const allowed = pinRule(['row0', 'row1'], pins, /^row/, 'pa', () => true)
+        range(2).map(i => range(4).filter(j => allowed(i, j))).should.deep.equal([[0, 3], [1]])
+        ;(() => pinRule(['row0'], pins, /^row/, 'pa', n => n === 'row1')).should.throw('pin 2 of "pa" is on row1, a line it does not take')
+        ;(() => pinRule(['row0'], pins, /^row/, 'pa', () => false)).should.throw('which no board has')
+        // the least total would give the line the pin next to it; the rule gives it the far one
+        const at = [[[0, 0, 0]], [[100, 0, 0]]], near = [[1, 0, 0], [99, 0, 0]]
+        route(at, near).map(r => r.pin).should.deep.equal([0, 1])
+        route(at, near, 'end', (i, j) => i !== j).map(r => r.pin).should.deep.equal([1, 0])
+        ;(() => route(at, near, 'end', (i, j) => j === 0)).should.throw().with.property('line')
+    })
+
+    // a pcb of two key boards, a switch and the contact its row's wire goes into on each, and a connector on a third
+    const results = (pa) => {
+        const point = (name, x, index) => ({x, y: 0, r: 0, meta: {name, index}})
+        const fp = (ref, x, y, pads) => `(footprint "t" (at ${x} ${y}) (property "Reference" "${ref}") ` + pads.map(([n, net, dx]) =>
+            `(pad "${n}" smd rect (at ${dx || 0} 0) (size 1 1) (layers "B.Cu")${net ? ` (net 1 "${net}")` : ''})`).join(' ') + ')'
+        return {units: {}, pcbs: {p: {
+            footprints: {key: {point: point('k1', 0, 1)}, key_2: {point: point('k2', 50, 2)},
+                idc_row: {point: point('k1', 0, 1)}, idc_row_2: {point: point('k2', 50, 2)}, pa_rows: {point: point('ctrl', 100, 3)}},
+            outlines: {raw: {models: Object.fromEntries([0, 50, 100].map(x =>
+                [x, m.model.move(new m.models.Rectangle(30, 30), [x - 15, -25])]))}},
+            preview: {kicad_pcb: '(kicad_pcb ' + [fp('SW1', 0, 0, [['2', 'row0']]), fp('SW2', 50, 0, [['2', 'row0']]),
+                fp('idc_row', 0, -10, [['1', 'row0']]), fp('idc_row_2', 50, -10, [['1', 'row0']]),
+                fp('pa_rows', 100, -10, pa)].join(' ') + ')'},
+        }}}
+    }
+
+    it('puts a line on a board at the pads the spec\'s at: names, and not at the leads\' connectors', function() {
+        const spec = {lines: '^row', at: '^idc_', leads: {pa_rows: '^row'}}
+        const [line] = harness(results([['1', undefined, 0], ['2', 'row0', 2], ['3', 'GND', 4]]), 'p', spec)
+        line.pin.should.equal('2')
+        line.boards.should.deep.equal(['k1', 'k2'])
+        line.segments.map(s => s.straight).should.deep.equal([50])
+        line.lead.should.be.closeTo(100 + 2 - 50, 1e-9)
+        // every footprint's pads but the connector's, by default: the switch's and the contact's middle on each board
+        const [all] = harness(results([['1'], ['2']]), 'p', {lines: '^row', leads: {pa_rows: '^row'}})
+        all.boards.should.deep.equal(['k1', 'k2'])
+        all.pin.should.equal('1')
+        ;(() => harness(results([['1', 'GND'], ['2', 'GND']]), 'p', spec)).should.throw('"pa_rows" has no pin on no net left for row0')
     })
 })

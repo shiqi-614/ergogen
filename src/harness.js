@@ -10,6 +10,8 @@
 //
 //   pcb: curved_right            # default: every pcb
 //   lines: ^(row|col)            # the nets to wire, a regex (default ^(row|col)); a net on one board only has its lead
+//   at: ^idc_                    # the footprints (their references, a regex) whose pads put a line on a board: the
+//                                # contacts its wire is pressed into, say (default every footprint's but the leads')
 //   leads:                       # a connector (the pcb's footprint name) and the nets it takes, a regex
 //     ph_rows: ^row
 //     ph_cols: ^col
@@ -23,7 +25,8 @@
 //   slack: [1.5, 10]             # cut = straight * 1.5 + 10 (default)
 //   service: 0                   # more on each lead (default 0)
 //
-// The lines take the pins that make the least total, chains and leads together. Run:
+// A connector's pin on a line's net (its entry's nets: in pcbs) is that line's; the other lines take the pins on no
+// net, the ones that make the least total, chains and leads together. Run:
 // node src/harness.js <config> [<spec.yaml>]
 
 const m = require('makerjs')
@@ -76,6 +79,9 @@ const shortestPath = (n, d, end) => {
     return {length, order}
 }
 
+// a cost no pin a line may take comes near
+const BARRED = 1e12
+
 // the least-cost assignment of rows to distinct columns (cost[i][j], rows <= columns), by trying every pin for every
 // line in turn (Kuhn and Munkres' method with potentials)
 const assign = (cost) => {
@@ -106,8 +112,9 @@ const assign = (cost) => {
 
 // The lines one connector takes: each line's chain through its boards and its lead to one of the pins, distinct pins
 // for the least total of chains and leads. at: each line's boards' points; pins: the pins' points; from: the spec's
-// lead_from. Gives each line's {order (of its boards), pin, board (the lead's), lead (its length)}.
-const route = (at, pins, from = 'end') => {
+// lead_from; allowed(line, pin): whether the line may take the pin (default any). Gives each line's {order (of its
+// boards), pin, board (the lead's), lead (its length)}, a line left no pin it may take an error.
+const route = (at, pins, from = 'end', allowed = () => true) => {
     const d = ps => (i, j) => dist(ps[i], ps[j])
     let options
     if (from === 'end') options = at.map(ps => pins.map(p => {
@@ -122,7 +129,11 @@ const route = (at, pins, from = 'end') => {
         })
     })
     else throw new Error(`harness: lead_from "${from}" is neither end nor nearest`)
-    const of = assign(options.map(row => row.map(o => o.total)))
+    const of = assign(options.map((row, i) => row.map((o, j) => allowed(i, j) ? o.total : BARRED)))
+    of.forEach((j, i) => {
+        if (allowed(i, j)) return
+        throw Object.assign(new Error(`harness: no pin left for line ${i}`), {line: i})
+    })
     return options.map((row, i) => ({order: row[of[i]].order, pin: of[i], board: row[of[i]].board, lead: row[of[i]].lead}))
 }
 
@@ -131,11 +142,27 @@ const route = (at, pins, from = 'end') => {
 const pinsOf = pads => Object.values(pads.reduce((byNum, pad) => ({...byNum, [pad.num]: byNum[pad.num] || pad}), {}))
     .filter(pad => /^\d+$/.test(pad.num)).sort((p, q) => num(p.num) - num(q.num))
 
+// Which pins of a connector each of its lines (names) may take: a pin on a line's net only that line, a pin on no net
+// any line not so fixed, a pin on another net none. A pin on a line the connector does not take is an error. Gives
+// allowed(line index, pin index).
+const pinRule = (names, pins, lineRe, connector, known) => {
+    const fixed = {}
+    pins.forEach((pad, j) => {
+        if (!pad.net || !lineRe.test(pad.net)) return
+        if (!names.includes(pad.net)) throw new Error(`harness: pin ${pad.num} of "${connector}" is on ${pad.net}, ` +
+            (known(pad.net) ? 'a line it does not take' : 'which no board has'))
+        fixed[pad.net] = j
+    })
+    return (i, j) => names[i] in fixed ? fixed[names[i]] === j : !pins[j].net
+}
+
 // One pcb's harness. results: ergogen's (debug) results, the cases skipped or not; spec as above.
 const harness = exports.harness = (results, pcbName, spec = {}) => {
     const pcb = results.pcbs[pcbName]
     const top = results.units.boardTop ?? 0
     const lineRe = new RegExp(spec.lines || '^(row|col)')
+    const atRe = spec.at && new RegExp(spec.at)
+    const connectors = new Set(Object.keys(spec.leads || {}))
     const [factor, margin] = spec.slack || [1.5, 10]
     const service = spec.service || 0
     // each placed footprint's point: the keys' parts by the references the preview gives them, the others by name
@@ -173,10 +200,10 @@ const harness = exports.harness = (results, pcbName, spec = {}) => {
         return {apart: dist(A.middle, B.middle), angle: Math.acos(Math.min(1, cos)) * DEG, gap}
     }
     // each line's boards: the middle of its pads on each (a key's board known by its switch's point first: its other
-    // parts' points are moved from it)
+    // parts' points are moved from it), not counting the leads' connectors, whose pins are where the leads end
     for (const f of footprints) if (/^SW\d+$/.test(f.ref)) boardInfo(boardOf(f), pointOf[f.ref])
     const lines = {}
-    for (const f of footprints) for (const pad of f.pads) {
+    for (const f of footprints.filter(g => !connectors.has(g.ref) && (!atRe || atRe.test(g.ref)))) for (const pad of f.pads) {
         if (!pad.net || !lineRe.test(pad.net)) continue
         const board = boardOf(f)
         boardInfo(board, pointOf[f.ref])
@@ -204,7 +231,13 @@ const harness = exports.harness = (results, pcbName, spec = {}) => {
         const names = Object.keys(lines).filter(n => new RegExp(netRe).test(n) && !taken.has(n)).sort()
         if (names.length > pins.length) throw new Error(`harness: ${names.length} lines for the ${pins.length} pins of "${connector}"`)
         const ats = names.map(n => Object.values(lines[n]).map(mid))
-        route(ats, pinAt, spec.lead_from).forEach((r, i) => {
+        const allowed = pinRule(names, pins, lineRe, connector, n => n in lines)
+        let routes
+        try { routes = route(ats, pinAt, spec.lead_from, allowed) } catch (error) {
+            if (error.line === undefined) throw error
+            throw new Error(`harness: "${connector}" has no pin on no net left for ${names[error.line]}`)
+        }
+        routes.forEach((r, i) => {
             const n = names[i], on = Object.keys(lines[n])
             taken.add(n)
             const boards = r.order.map(j => on[j]), at = r.order.map(j => ats[i][j])
@@ -230,7 +263,7 @@ const harness = exports.harness = (results, pcbName, spec = {}) => {
     return out
 }
 
-exports._internals = {shortestPath, assign, route, pinsOf}
+exports._internals = {shortestPath, assign, route, pinsOf, pinRule}
 
 // the tables, as Markdown
 const f0 = v => v.toFixed(0), f1 = v => v.toFixed(1)
