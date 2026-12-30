@@ -4,7 +4,7 @@
 // entry's nets: names); module boards bring their tracks and vias; the board edge is the pcb's outlines.
 const m = require('makerjs')
 const { parse, serialize, head, str, child } = require('./sexpr')
-const { num, placeFootprint, placeholder } = require('./place_footprint')
+const { num, isField, isHidden, placeFootprint, placeholder } = require('./place_footprint')
 const { fetchWhat, normalizeWhat, checkRepo } = require('./fetcher')
 const Cache = require('./cache')
 
@@ -47,17 +47,27 @@ const loadFootprint = cachedRead(new Cache('preview_footprint', undefined, false
         return null
     })
 
-// A module board's pad nets, from its .kicad_pcb: {names: {net code: name}, pins: {reference: {pad number: [pin of
-// the 1st pad with that number, of the 2nd, ...]}}}, a pin being {name, pinfunction, pintype}
-const loadModuleNets = cachedRead(new Cache('preview_module_nets', undefined, false), nodes => {
+const angleOf = at => (at && at.length > 3 && parseFloat(at[3])) || 0
+
+// A module board's pad nets and labels, from its .kicad_pcb: {names: {net code: name}, pins: {reference: {pad number:
+// [pin of the 1st pad with that number, of the 2nd, ...]}}, labels: {reference: {x, y, angle, hide}}}, a pin being
+// {name, pinfunction, pintype} and a label where the board puts its reference: x, y in its footprint's frame (as the
+// file has it, so a back footprint's flipped), the angle to the footprint's, and whether it is hidden
+const readModuleBoard = nodes => {
     const pcb = nodes.find(n => head(n) === 'kicad_pcb')
     if (!pcb) return null
     const names = {}
     for (const n of pcb.filter(c => head(c) === 'net')) names[n[1]] = str(n[2])
     const pins = {}
+    const labels = {}
     for (const fp of pcb.filter(c => head(c) === 'footprint')) {
-        const ref = fp.find(c => (head(c) === 'property' && str(c[1]) === 'Reference') || (head(c) === 'fp_text' && c[1] === 'reference'))
+        const ref = fp.find(c => isField(c, 'Reference'))
         if (!ref) continue
+        const at = child(ref, 'at')
+        if (at) {
+            labels[str(ref[2])] = {x: parseFloat(at[1]), y: parseFloat(at[2]),
+                angle: angleOf(at) - angleOf(child(fp, 'at')), hide: isHidden(ref)}
+        }
         const byNumber = pins[str(ref[2])] = {}
         for (const pad of fp.filter(c => head(c) === 'pad')) {
             const net = child(pad, 'net')
@@ -69,8 +79,9 @@ const loadModuleNets = cachedRead(new Cache('preview_module_nets', undefined, fa
             })
         }
     }
-    return {names, pins}
-}, () => undefined)
+    return {names, pins, labels}
+}
+const loadModuleBoard = cachedRead(new Cache('preview_module_nets', undefined, false), readModuleBoard, () => undefined)
 
 // KicadGen makes every module a sheet named after it, so the module's local nets get that path
 const sheetNet = (module, name) => name && name.startsWith('/') ? `/${module}${name}` : name
@@ -143,11 +154,11 @@ const edgeCuts = (model) => {
     return items
 }
 
-// module copper, already in board coordinates (pcbs.js processModules); nets: module name -> loadModuleNets result
-const moduleCopper = (pcb, nets, code) => {
+// module copper, already in board coordinates (pcbs.js processModules); boards: module name -> loadModuleBoard result
+const moduleCopper = (pcb, boards, code) => {
     const items = []
     for (const [module, mod] of Object.entries(pcb.modules || {})) {
-        const net = n => String(code(sheetNet(module, nets[module]?.names[n])))
+        const net = n => String(code(sheetNet(module, boards[module]?.names[n])))
         for (const s of mod.segments || []) {
             items.push(['segment', ['start', num(s.start.x), num(s.start.y)], ['end', num(s.end.x), num(s.end.y)],
                 ['width', num(+s.width)], ['layer', {q: s.layer}], ['net', net(s.net)]])
@@ -215,10 +226,10 @@ exports.build = async (pcb) => {
         console.error(`Preview board: cannot fetch footprint for ${part.reference}:`, error.message)
         return null
     })))
-    const moduleNets = {}
-    await Promise.all(Object.entries(pcb.modules || {}).map(([module, mod]) => loadModuleNets(mod.config && mod.config.what)
-        .then(nets => { moduleNets[module] = nets })
-        .catch(error => console.error(`Preview board: cannot read the nets of module ${module}:`, error.message))))
+    const moduleBoards = {}
+    await Promise.all(Object.entries(pcb.modules || {}).map(([module, mod]) => loadModuleBoard(mod.config && mod.config.what)
+        .then(read => { moduleBoards[module] = read })
+        .catch(error => console.error(`Preview board: cannot read the board of module ${module}:`, error.message))))
     const netNames = []
     const codes = new Map()
     const code = name => {
@@ -230,7 +241,7 @@ exports.build = async (pcb) => {
         const name = footprintName(part.what)
         let pins = part.pins
         if (part.module) {
-            const own = moduleNets[part.module]?.pins[part.reference] || {}
+            const own = moduleBoards[part.module]?.pins[part.reference] || {}
             pins = Object.fromEntries(Object.entries(own).map(([number, list]) =>
                 [number, list.map(pin => ({...pin, name: sheetNet(part.module, pin.name)}))]))
         }
@@ -244,12 +255,15 @@ exports.build = async (pcb) => {
             value: part.value,
             uuid: uuidFor(i + 1),
             pins,
-            code
+            code,
+            // a module's footprint comes from the library, whose reference may sit on a pad the module puts beside
+            // it: the module board says where it goes, as KicadGen has it
+            label: part.module && moduleBoards[part.module]?.labels[part.reference]
         })
     })
-    items.push(...edgeCuts(pcb.outlines && pcb.outlines.raw), ...moduleCopper(pcb, moduleNets, code))
+    items.push(...edgeCuts(pcb.outlines && pcb.outlines.raw), ...moduleCopper(pcb, moduleBoards, code))
     return board(items, netNames)
 }
 
 exports.placeFootprint = placeFootprint
-exports._internals = {collectParts}
+exports._internals = {collectParts, readModuleBoard}

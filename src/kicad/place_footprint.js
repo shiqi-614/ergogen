@@ -133,11 +133,13 @@ const stripIds = n => {
     }
 }
 
+// a footprint's field: (property "Reference" ...), or the old (fp_text reference ...)
+const isField = (c, field) => (head(c) === 'property' && str(c[1]) === field)
+    || (head(c) === 'fp_text' && c[1] === field.toLowerCase())
+
 const setField = (body, field, text) => {
     for (const c of body) {
-        if ((head(c) === 'property' && str(c[1]) === field) || (head(c) === 'fp_text' && c[1] === field.toLowerCase())) {
-            c[2] = {q: text}
-        }
+        if (isField(c, field)) c[2] = {q: text}
     }
 }
 
@@ -152,8 +154,33 @@ const setPadNet = (pad, pin, code) => {
     if (pin.pintype) pad.push(['pintype', {q: pin.pintype}])
 }
 
+// (hide yes), or the old bare hide, in a field or in its effects
+const isHide = c => c === 'hide' || head(c) === 'hide'
+const isHidden = text => [...text.slice(3), ...(child(text, 'effects') || [])]
+    .some(c => c === 'hide' || (head(c) === 'hide' && c[1] !== 'no'))
+const setHidden = (text, hidden) => {
+    const effects = child(text, 'effects')
+    if (effects) effects.splice(0, effects.length, ...effects.filter(c => !isHide(c)))
+    text.splice(3, text.length - 3, ...text.slice(3).filter(c => !isHide(c)))
+    const layer = text.findIndex(c => head(c) === 'layer')
+    if (hidden) text.splice(layer >= 0 ? layer + 1 : text.length, 0, ['hide', 'yes'])
+}
+
+// label: {x, y, angle, hide}, where the reference goes instead of where the library has it: x, y in the placed
+// footprint's frame (flipped on the back, as a board file has it), the angle to the footprint's; the font stays
+const placeLabel = (body, {x, y, angle, hide}, r) => {
+    const field = body.find(c => isField(c, 'Reference'))
+    if (!field) return
+    const at = child(field, 'at')
+    const rest = at ? at.slice(4) : []
+    const placed = ['at', num(x), num(y), deg360(angle + r), ...rest]
+    if (at) field.splice(field.indexOf(at), 1, placed)
+    else field.splice(3, 0, placed)
+    setHidden(field, hide)
+}
+
 // pins: {pad number: [pin of the 1st pad with that number, of the 2nd, ...]}; a single pin covers all of them
-const placeFootprint = (mod, {name, x, y, r, back, reference, value, uuid, pins, code}) => {
+const placeFootprint = (mod, {name, x, y, r, back, reference, value, uuid, pins, code, label}) => {
     const body = mod.slice(2).filter(c => !(isList(c) && DROP.includes(c[0]))).map(clone)
     stripIds(body)
     const seen = {}
@@ -173,6 +200,7 @@ const placeFootprint = (mod, {name, x, y, r, back, reference, value, uuid, pins,
     }
     setField(body, 'Reference', reference)
     if (value) setField(body, 'Value', value)
+    if (label) placeLabel(body, label, r)
     const layer = body.findIndex(c => head(c) === 'layer')
     body.splice(layer + 1, 0, ['uuid', {q: uuid}], ['at', num(x), num(y), deg180(r)])
     return ['footprint', {q: name}, ...body]
@@ -186,4 +214,4 @@ const placeholder = (name) => ['footprint', {q: name}, ['layer', {q: 'F.Cu'}],
         ['effects', ['font', ['size', '0.8', '0.8'], ['thickness', '0.12']]]],
     ['fp_circle', ['center', '0', '0'], ['end', '1.5', '0'], ['stroke', ['width', '0.12'], ['type', 'solid']], ['layer', {q: 'F.Fab'}]]]
 
-module.exports = {num, placeFootprint, placeholder}
+module.exports = {num, isField, isHidden, placeFootprint, placeholder}
