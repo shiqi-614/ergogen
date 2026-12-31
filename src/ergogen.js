@@ -121,6 +121,15 @@ const pcbPoints = (points, pcb) => {
     return Object.keys(own).length ? own : points
 }
 
+// What kicadgen is sent for a pcb: the points it draws the matrix from, the pcb's name, the config's text (each zip's
+// <pcb>.yaml) and the pcb but its preview board, whose footprints and modules kicadgen places in the outline it draws.
+// The whole results went before, with every pcb's preview board and the zips made before this pcb's: up to 5.2 MB a
+// pcb on the ErgoCai example, and kicadgen logs each request whole.
+const kicadgenInput = (points, name, results) => {
+    const {preview, ...pcb} = results.pcbs[name]
+    return {points, pcb: {name}, results: {raw: results.raw, pcbs: {[name]: pcb}}}
+}
+
 // The KiCad project of every pcb, from kicadgen (the server's "Generate"): a zip each, base64. A failure is logged
 // and leaves the projects out.
 const kicadProjects = async (results, logger) => {
@@ -132,7 +141,7 @@ const kicadProjects = async (results, logger) => {
             // a mirrored pcb is placed on the mirrored points
             const points = pcbPoints(pcbConfig.mirror ? mirror_points : normal_points, results.pcbs?.[name])
             const response = await axios.post(stage_configs.KICADGEN_API_URL,
-                {points, pcb: {name}, results},
+                kicadgenInput(points, name, results),
                 {headers: {'Content-Type': 'application/json'}, responseType: 'arraybuffer'})
             results.kicad[name] = Buffer.from(response.data, 'binary').toString('base64')
         }
