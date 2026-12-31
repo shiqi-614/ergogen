@@ -21,6 +21,35 @@ function getKey(github) {
 // A repo's main branch is looked up at most this often: GitHub allows 60 API requests an hour without a token.
 const RECHECK_MS = 5 * 60 * 1000;
 const checks = new Map();
+// per repo whose last check GitHub did not answer: why (see unanswered), for the errors of its downloads
+const unchecked = new Map();
+
+// an error of axios that is a timeout: the system's (ETIMEDOUT), or axios's own when a request has a timeout
+const isTimeout = error => error.code === 'ETIMEDOUT' || (error.code === 'ECONNABORTED' && /timeout/i.test(error.message));
+
+// Why GitHub's API did not say which commit is the newest: {why: in words, resetAt: when it answers again (ms), if it
+// said so}. Its hourly limit used up is read off its rate limit headers, which it shows to browsers too.
+const unanswered = error => {
+    const response = error.response;
+    if (!response) {
+        return { why: isTimeout(error) ? 'it did not answer in time' : `it could not be reached (${error.code || error.message})`, resetAt: null };
+    }
+    const headers = response.headers || {};
+    const header = name => typeof headers.get === 'function' ? headers.get(name) : headers[name];
+    const limit = header('x-ratelimit-limit');
+    const reset = Number(header('x-ratelimit-reset'));
+    if (String(header('x-ratelimit-remaining')) === '0' && limit && reset) {
+        return { why: `it answers ${limit} requests an hour, and they are used up`, resetAt: reset * 1000 };
+    }
+    return { why: `it answered ${response.status}`, resetAt: null };
+};
+
+// when to try again, in words: when GitHub answers again, as of now, or later
+const retryAt = resetAt => {
+    if (!resetAt) return 'later';
+    const minutes = Math.max(1, Math.ceil((resetAt - Date.now()) / 60000));
+    return minutes === 1 ? 'in a minute' : `in ${minutes} minutes`;
+};
 
 // The commit at the head of the repo's main branch. Files it changed since the last check are dropped from every
 // cache first, so the next fetch downloads them again. Without an answer from GitHub (offline, rate limited) the
@@ -38,9 +67,13 @@ function checkRepo(name) {
             });
             head = String(data).trim();
         } catch (error) {
-            console.warn(`Can't check ${repo} for changes, using the cached files:`, error.message);
+            const not = unanswered(error);
+            unchecked.set(repo, not);
+            console.warn(`Can't check ${repo} for changes (GitHub: ${not.why}; try again ${retryAt(not.resetAt)}), using the cached files`
+                + (known ? ` as of commit ${known.commit.slice(0, 7)}` : ''));
             return known ? known.commit : null;
         }
+        unchecked.delete(repo);
         if (known && known.commit === head) {
             repoCache.set(repo, known);
             return head;
@@ -87,6 +120,52 @@ function rawUrl(name, ref, path) {
     return `${GITHUB_RAW_BASE_URL}/${name.replace(/\/+$/, '')}/${ref}/${file}`;
 }
 
+// A download from GitHub that failed, as an error whose message says which file of which repo, at which commit (or
+// on the main branch, when no commit is known), why, and what to do, in English (a host can say it in its own words:
+// ergogen-gui's zh.ts). error.github is {kind, repo, file, commit}, for a host that answers by the kind (the server's
+// status):
+// - missing: GitHub has no such file at the newest commit it named, or on main;
+// - maybe-newer: none at the commit last seen, which is what files come from while GitHub does not say which commit
+//   is the newest (checkRepo): the file may have been added since;
+// - status: GitHub answered another status; unreachable: no answer; timeout: no answer in time.
+// The axios error is error.cause, and its response and code stay on the error: preview_pcb.js reads
+// error.response.status.
+class GithubFileError extends Error {
+    constructor(cause, github, commit) {
+        const repo = repoOf(github);
+        const file = github.file;
+        const short = commit && commit.slice(0, 7);
+        const at = commit ? `commit ${short}` : 'branch main';
+        const status = cause.response && cause.response.status;
+        const not = unchecked.get(repo);
+        let kind, message;
+        if (status === 404 && commit && not) {
+            kind = 'maybe-newer';
+            message = `There is no file ${file} in ${repo} at commit ${short}. That is the newest commit known here, as GitHub `
+                + `did not answer which one is the newest (${not.why}); the file may have been added since. `
+                + `Try again ${retryAt(not.resetAt)}.`;
+        } else if (status === 404) {
+            kind = 'missing';
+            message = `There is no file ${file} in ${repo} (${at}): it may have been removed or renamed`;
+        } else if (status) {
+            kind = 'status';
+            message = `GitHub answered ${status} to the download of ${file} from ${repo} (${at}). Try again later.`;
+        } else if (isTimeout(cause)) {
+            kind = 'timeout';
+            message = `GitHub did not answer in time to the download of ${file} from ${repo} (${at}). Try again later.`;
+        } else {
+            kind = 'unreachable';
+            message = `Could not reach GitHub to download ${file} from ${repo} (${at}): ${cause.code || cause.message}. Try again later.`;
+        }
+        super(message);
+        this.name = 'GithubFileError';
+        this.github = { kind, repo, file, commit: commit || null };
+        this.cause = cause;
+        this.response = cause.response;
+        this.code = cause.code;
+    }
+}
+
 // a file that several parts ask for at once is downloaded once
 const downloads = new Map();
 
@@ -102,7 +181,12 @@ async function fetchFromGithub(github) {
         downloads.set(key, (async () => {
             // a file of a known commit never changes, and all files of a run come from the same commit
             const url = `${GITHUB_RAW_BASE_URL}/${repoOf(github)}/${commit || 'main'}/${github.file}`;
-            const { data } = await axios.get(url);
+            let data;
+            try {
+                ({ data } = await axios.get(url));
+            } catch (error) {
+                throw new GithubFileError(error, github, commit);
+            }
             const response = { data };
 
             // keep the file's text, with when it was fetched
@@ -121,4 +205,4 @@ async function fetchFromGithub(github) {
     }
 }
 
-module.exports = { fetchFromGithub, checkRepo, blobOf, rawUrl };
+module.exports = { fetchFromGithub, checkRepo, blobOf, rawUrl, GithubFileError };

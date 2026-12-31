@@ -16,6 +16,17 @@ const PORT = process.env.PORT || 3001;
 // body-parser's own 100kb is less than a whole keyboard's config sent for Generate, and 1mb is what nginx takes by
 // default: a bigger limit here needs nginx's client_max_body_size raised too
 const JSON_BODY_LIMIT = process.env.JSON_BODY_LIMIT || '1mb';
+// What a run that failed on a file the config names on GitHub is answered with, by the kind of failure (error.github,
+// kicad/github_fetcher.js): 400 when GitHub has no such file (the config asks for one that is not there: removed or
+// renamed), 502 when GitHub did not give it (another status, no answer, or not saying which commit is the newest).
+// The answer carries the error's own message, which names the repo, the file and the commit.
+const GITHUB_ERROR_STATUS = {
+    missing: 400,
+    'maybe-newer': 502,
+    status: 502,
+    unreachable: 502,
+    timeout: 502,
+};
 
 // Middleware
 app.use(cors());
@@ -26,7 +37,16 @@ app.use(bodyParser.urlencoded({ extended: true }));
 // Example API endpoint
 // Helper function for error handling
 const handleError = (error, res) => {
-    if (error.code === 'ERR_INVALID_ARG_VALUE') {
+    const githubStatus = error.github && GITHUB_ERROR_STATUS[error.github.kind];
+    if (githubStatus) {
+        console.error(`Answered ${githubStatus}: ${error.message}`);
+        res.status(githubStatus).json({
+            success: false,
+            error: {
+                message: error.message,
+            },
+        });
+    } else if (error.code === 'ERR_INVALID_ARG_VALUE') {
         res.status(400).json({
             success: false,
             error: {
