@@ -5,6 +5,8 @@
 // With options.tolerant (ergogen-gui's preview), every outline, pcb, case and assembly is made on its own: one that
 // fails is noted in results.errors under its name (e.g. "pcbs.left": the message) and the others are still made.
 // Points stay all or nothing, everything else is made of them. Without it, any failure fails the run, as before.
+// The KiCad projects are made each on its own in any run, as the rest of a Generate is good without them: a pcb
+// kicadgen makes none for is noted in results.errors (made for it if need be) as "kicad.<pcb>".
 // With options.skip: ['cases'], the cases (the slowest part, solids and STL) and the assemblies made of them are
 // left out, for a host that shows something else for now.
 
@@ -130,25 +132,60 @@ const kicadgenInput = (points, name, results) => {
     return {points, pcb: {name}, results: {raw: results.raw, pcbs: {[name]: pcb}}}
 }
 
-// The KiCad project of every pcb, from kicadgen (the server's "Generate"): a zip each, base64. A failure is logged
-// and leaves the projects out.
+// What kicadgen said when it answered with an error: the "details" (or the "error") of its JSON, else its text, an
+// HTML page's tags left out
+const kicadgenSaid = data => {
+    const text = (typeof data === 'string' ? data : new TextDecoder().decode(data || new Uint8Array())).trim()
+    try {
+        const said = JSON.parse(text)
+        const why = said?.details ?? said?.error
+        if (why !== undefined && why !== null) return String(why)
+    } catch (e) {
+        // not JSON: a page or plain text
+    }
+    return text.replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()
+}
+
+// Why kicadgen made no project for a pcb, in a line: what it answered, that it did not answer in the time it is given,
+// that it did not answer at all (the connection's error code: refused, no such host, reset), or the error itself when
+// it was not kicadgen's
+const kicadgenFailure = (error, timeout) => {
+    if (!error?.isAxiosError) return String(error?.message ?? error)
+    if (error.response) {
+        const said = kicadgenSaid(error.response.data).slice(0, 1000)
+        return `KicadGen answered ${error.response.status}${said ? `: ${said}` : ''}`
+    }
+    // axios's own timeout (ETIMEDOUT is the system's, connecting)
+    if (error.code === 'ECONNABORTED') return `KicadGen did not answer within ${timeout / 1000} s`
+    return `KicadGen did not answer (${error.code || error.message})`
+}
+
+// The KiCad project of every pcb, from kicadgen (the server's "Generate"): a zip each, base64, asked for one pcb at a
+// time. A pcb kicadgen makes none for is noted in results.errors as "kicad.<pcb>", with why, and the next pcb is still
+// asked for.
 const kicadProjects = async (results, logger) => {
     logger('Creating KiCad Project...' + stage_configs.KICADGEN_API_URL)
-    try {
-        results.kicad = {}
-        const {mirror_points, normal_points} = u.splitMirrorPoints(results.points)
-        for (const [name, pcbConfig] of Object.entries(results.canonical.pcbs)) {
+    results.kicad = {}
+    const timeout = stage_configs.KICADGEN_TIMEOUT_MS
+    const failed = []
+    const {mirror_points, normal_points} = u.splitMirrorPoints(results.points)
+    for (const [name, pcbConfig] of Object.entries(results.canonical.pcbs || {})) {
+        try {
             // a mirrored pcb is placed on the mirrored points
             const points = pcbPoints(pcbConfig.mirror ? mirror_points : normal_points, results.pcbs?.[name])
             const response = await axios.post(stage_configs.KICADGEN_API_URL,
                 kicadgenInput(points, name, results),
-                {headers: {'Content-Type': 'application/json'}, responseType: 'arraybuffer'})
+                {headers: {'Content-Type': 'application/json'}, responseType: 'arraybuffer', timeout})
             results.kicad[name] = Buffer.from(response.data, 'binary').toString('base64')
+        } catch (error) {
+            const why = kicadgenFailure(error, timeout)
+            if (!results.errors) results.errors = {}
+            results.errors[`kicad.${name}`] = why
+            failed.push(name)
+            console.error(`No KiCad project for ${name}: ${why}`)
         }
-        logger('Create KiCad Project without error.')
-    } catch (error) {
-        console.error('There was a problem with the fetch operation:', error)
     }
+    logger(failed.length ? `KiCad projects not made: ${failed.join(', ')}` : 'Create KiCad Project without error.')
 }
 
 // Everything: what processBasic makes, then each pcb's KiCad preview board, the KiCad projects when asked for (a
