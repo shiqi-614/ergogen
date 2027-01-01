@@ -7,9 +7,8 @@ module.exports = { parseContent };
 function parseContent(content) {
     const result = {};
 
-    const bracketStack = [];
-    const contentObjStack = [];
-    contentObjStack.push(["root", result]);
+    // the lists open around the text read so far, as the objects they are read into
+    const contentObjStack = [result];
     let currentContent = '';
     let curObj = result;
     let inString = false;
@@ -23,12 +22,12 @@ function parseContent(content) {
             }
         } else {
             if (char === '(') {
-                if (currentContent.trim()) {;
+                if (currentContent.trim()) {
                     const section  = parseSection(currentContent);
                     if (section) {
                         const {key, data} = section;
                         if (typeof data === 'object' && data !== null) {
-                            contentObjStack.push([key, data]);
+                            contentObjStack.push(data);
                             updateOrAppendToKey(curObj, key, data);
                             curObj = data;
                         } else {
@@ -36,29 +35,17 @@ function parseContent(content) {
                         }
                     }
                 } 
-                bracketStack.push(char);
                 currentContent = '';
             } else if (char === ')') {
-                bracketStack.pop();
                 if (currentContent.trim()) {
                     const section  = parseSection(currentContent);
                     if (section) {
                         let {key, data} = section;
                         updateOrAppendToKey(curObj, key, data);
                     }
-                } else {
-                    if (contentObjStack.length > 0) {
-                        contentObjStack.pop();  // the list that just closed
-
-                        if (contentObjStack.length > 0) {
-                            const [key, data] = contentObjStack[contentObjStack.length - 1];
-                            if (typeof data === 'object' && data !== null) {
-                                curObj = data;
-                            }
-                        } else {
-                            curObj = result;  
-                        }
-                    }
+                } else if (contentObjStack.length > 0) {
+                    contentObjStack.pop();  // the list that just closed
+                    curObj = contentObjStack.length > 0 ? contentObjStack[contentObjStack.length - 1] : result;
                 }
                 currentContent = '';
             } else {
@@ -74,87 +61,33 @@ function parseContent(content) {
 }
 
 
+// What a (key …) list's own text holds, read by its key (from the text and its words); a key not here holds its text
+// after the key, or an empty object when there is none
+const readNumber = (section, words) => parseFloat(words[1])
+const readWord = (section, words) => words[1]
+const READERS = new Map(Object.entries({
+    start: parseCoordinates, end: parseCoordinates, at: parseCoordinates, center: parseCoordinates, xy: parseCoordinates,
+    mid: parseCoordinates,
+    size: parseSize,
+    xyz: parseXyz,
+    layer: parseLayers, layers: parseLayers,
+    property: readProperty, fp_text: readProperty,
+    footprint: (section, words) => ({name: words.length >= 3 ? `${words[1]}:${words[2]}` : words[1] || ''}),
+    roundrect_rratio: readNumber, thickness: readNumber, width: readNumber,
+    version: readWord, hide: readWord, generator: readWord, generator_version: readWord, type: readWord, uuid: readWord,
+    model: (section, words) => ({file: words[1]}),
+    pad: (section, words) => words.length == 4 ? {number: words[1], type: words[2], shape: words[3]}
+        : words.length == 3 ? {type: words[1], shape: words[2]} : {},
+}))
+
 // One (key …) list's own text, without the lists inside it: its key and what it holds
 function parseSection(section) {
-
     const words = section.match(/\b[\w-./]+\b/g);
-    let data;
-    if (words && words.length >= 1) {
-        const key = words[0];
-        switch (key) {
-            case 'start':
-            case 'end':
-            case 'at':
-            case 'center':
-            case 'xy':
-            case 'mid':
-                data = parseCoordinates(section);
-                return { key, data};
-            case 'size':
-                data = parseSize(section);
-                return { key, data};
-            case 'xyz':
-                data = parseXyz(section);
-                return {key, data};
-            case 'layer':
-            case 'layers':
-                data = parseLayers(section);
-                return { key, data};
-            case 'property':
-            case 'fp_text':
-                data = {};
-                const result = extractProperty(section)
-                if (result && result.property) {
-                    data[result.property] = result.value;
-                }
-                return { key, data };
-            case 'footprint':
-                data = {};
-                if (words.length >= 3) {
-                    data['name'] = `${words[1]}:${words[2]}`;
-                } else {
-                    data['name'] = words[1] || '';
-                }
-                return { key, data };
-            case 'roundrect_rratio':
-            case 'thickness':
-            case 'width':
-                data = parseFloat(words[1]);
-                return { key, data };
-            case 'version':
-            case 'hide':
-            case 'generator':
-            case 'generator_version':
-            case 'type':
-            case 'uuid':
-                data = words[1];
-                return { key, data};
-            case 'model':
-                data = {};
-                data['file'] = words[1];
-                return { key, data};
-            case 'pad':
-                data = {};
-                if (words.length == 4) {
-                    data["number"] = words[1];
-                    data["type"] = words[2];
-                    data["shape"] = words[3];
-                } else if (words.length == 3) {
-                    data["type"] = words[1];
-                    data["shape"] = words[2];
-                }
-                return {key, data};
-            default:
-                data = section.substr(key.length + 1).trim();
-                if (!data) {
-                    data = {}
-                } 
-                return { key, data };
-        }
-    } else {
-        return null;
-    }
-    
+    if (!words) return null;
+    const key = words[0];
+    const read = READERS.get(key);
+    if (read) return { key, data: read(section, words) };
+    return { key, data: section.substr(key.length + 1).trim() || {} };
 }
 
 function parseCoordinates(section) {
@@ -217,6 +150,16 @@ function updateOrAppendToKey(curObj, key, data) {
     } else {
         curObj[key] = data;
     }
+}
+
+// a (property "Name" "value") or (fp_text "name" "value") as {Name: value}, or an empty object
+function readProperty(section) {
+    const data = {};
+    const result = extractProperty(section);
+    if (result && result.property) {
+        data[result.property] = result.value;
+    }
+    return data;
 }
 
 // a (property "Name" "value") or (fp_text "name" "value")'s name and value, its spaces squeezed
