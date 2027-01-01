@@ -1,28 +1,35 @@
 const axios = require('axios');
 const Cache = require('./cache');
 
-// Files are kept until their repo changes them (checkRepo), not for a fixed time; the TTL only clears out files
-// nothing has asked for in a month.
-const MONTH = 30 * 24 * 60 * 60 * 1000;
-const gitCache = new Cache('github', MONTH);
-// per repo: the commit the cached files were last checked against, and the blob id of each of its files
-const repoCache = new Cache('github_repos', MONTH);
-
 const GITHUB_RAW_BASE_URL = 'https://raw.githubusercontent.com';
 const GITHUB_API_URL = 'https://api.github.com';
-
-// some callers give the repo with a trailing slash
-const repoOf = (github) => github.repo.replace(/\/+$/, '');
-
-function getKey(github) {
-    return [repoOf(github), github.file].join("/");
-}
-
+const MONTH = 30 * 24 * 60 * 60 * 1000;
 // A repo's main branch is looked up at most this often: GitHub allows 60 API requests an hour without a token.
 const RECHECK_MS = 5 * 60 * 1000;
+
+// What this module keeps, for every run of the process (on the server, every request's):
+// - the files' texts by "<repo>/<file>", written and read by fetchFromGithub. A file is kept until its repo changes it
+//   (checkRepo drops it, and the other caches' copies, with Cache.forget), not for a fixed time: the time to live only
+//   clears out files nothing has asked for in a month;
+const gitCache = new Cache('github', MONTH);
+// - per repo, the commit the cached files were last checked against and the blob id of each of its files, written by
+//   checkRepo, read by checkRepo and blobOf;
+const repoCache = new Cache('github_repos', MONTH);
+// - per repo, when checkRepo last asked for its head commit, and the answer (a promise), which checkRepo gives again
+//   for RECHECK_MS;
 const checks = new Map();
-// per repo whose last check GitHub did not answer: why (see unanswered), for the errors of its downloads
+// - per repo whose last check GitHub did not answer, why (unanswered's), written by checkRepo, read by the errors of the
+//   repo's downloads (GithubFileError);
 const unchecked = new Map();
+// - the downloads under way by key, so that a file several parts ask for at once is downloaded once (fetchFromGithub).
+const downloads = new Map();
+
+// some callers give the repo with a trailing slash
+const repoName = name => name.replace(/\/+$/, '');
+
+function getKey(github) {
+    return [repoName(github.repo), github.file].join("/");
+}
 
 // an error of axios that is a timeout: the system's (ETIMEDOUT), or axios's own when a request has a timeout
 const isTimeout = error => error.code === 'ETIMEDOUT' || (error.code === 'ECONNABORTED' && /timeout/i.test(error.message));
@@ -51,21 +58,47 @@ const retryAt = resetAt => {
     return minutes === 1 ? 'in a minute' : `in ${minutes} minutes`;
 };
 
+// the commit at the head of the repo's main branch, as GitHub's API says
+const headCommit = async repo => {
+    const { data } = await axios.get(`${GITHUB_API_URL}/repos/${repo}/commits/main`, {
+        headers: { Accept: 'application/vnd.github.sha' }
+    });
+    return String(data).trim();
+};
+
+// the blob id of each file of a commit ({path: id}), or null when GitHub does not list them all
+const blobsAt = async (repo, commit) => {
+    let blobs = null;
+    try {
+        const { data } = await axios.get(`${GITHUB_API_URL}/repos/${repo}/git/trees/${commit}?recursive=1`);
+        if (!data.truncated) {
+            blobs = {};
+            for (const entry of data.tree) {
+                if (entry.type === 'blob') blobs[entry.path] = entry.sha;
+            }
+        }
+    } catch (error) {
+        console.warn(`Can't list the files of ${repo}:`, error.message);
+    }
+    return blobs;
+};
+
+// the files whose blob id differs between two lists of a repo's files, one in only one of them too
+const changedPaths = (before, after) =>
+    [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(path => before[path] !== after[path]);
+
 // The commit at the head of the repo's main branch. Files it changed since the last check are dropped from every
 // cache first, so the next fetch downloads them again. Without an answer from GitHub (offline, rate limited) the
 // cached files stay in use, as of the last commit seen, or null for none.
 function checkRepo(name) {
-    const repo = name.replace(/\/+$/, '');
+    const repo = repoName(name);
     const last = checks.get(repo);
     if (last && Date.now() - last.at < RECHECK_MS) return last.commit;
     const commit = (async () => {
         const known = repoCache.get(repo);
         let head;
         try {
-            const { data } = await axios.get(`${GITHUB_API_URL}/repos/${repo}/commits/main`, {
-                headers: { Accept: 'application/vnd.github.sha' }
-            });
-            head = String(data).trim();
+            head = await headCommit(repo);
         } catch (error) {
             const not = unanswered(error);
             unchecked.set(repo, not);
@@ -78,23 +111,9 @@ function checkRepo(name) {
             repoCache.set(repo, known);
             return head;
         }
-        let blobs = null;
-        try {
-            const { data } = await axios.get(`${GITHUB_API_URL}/repos/${repo}/git/trees/${head}?recursive=1`);
-            if (!data.truncated) {
-                blobs = {};
-                for (const entry of data.tree) {
-                    if (entry.type === 'blob') blobs[entry.path] = entry.sha;
-                }
-            }
-        } catch (error) {
-            console.warn(`Can't list the files of ${repo}:`, error.message);
-        }
+        const blobs = await blobsAt(repo, head);
         // without both lists of files, all of the repo's go
-        const changed = known && blobs
-            ? [...new Set([...Object.keys(known.blobs), ...Object.keys(blobs)])].filter(path => known.blobs[path] !== blobs[path])
-            : null;
-        Cache.forget(repo, changed);
+        Cache.forget(repo, known && blobs ? changedPaths(known.blobs, blobs) : null);
         if (blobs) {
             repoCache.set(repo, { commit: head, blobs });
         } else {
@@ -109,7 +128,7 @@ function checkRepo(name) {
 // The blob id of a file at the commit checkRepo last saw: undefined while that commit's files aren't known (GitHub
 // didn't answer), null when the commit has no such file.
 function blobOf(name, path) {
-    const known = repoCache.get(name.replace(/\/+$/, ''));
+    const known = repoCache.get(repoName(name));
     if (!known) return undefined;
     return known.blobs[path] || null;
 }
@@ -117,7 +136,7 @@ function blobOf(name, path) {
 // where a file of a commit (or of a branch) is downloaded from
 function rawUrl(name, ref, path) {
     const file = path.split('/').map(encodeURIComponent).join('/');
-    return `${GITHUB_RAW_BASE_URL}/${name.replace(/\/+$/, '')}/${ref}/${file}`;
+    return `${GITHUB_RAW_BASE_URL}/${repoName(name)}/${ref}/${file}`;
 }
 
 // A download from GitHub that failed, as an error whose message says which file of which repo, at which commit (or
@@ -132,7 +151,7 @@ function rawUrl(name, ref, path) {
 // error.response.status.
 class GithubFileError extends Error {
     constructor(cause, github, commit) {
-        const repo = repoOf(github);
+        const repo = repoName(github.repo);
         const file = github.file;
         const short = commit && commit.slice(0, 7);
         const at = commit ? `commit ${short}` : 'branch main';
@@ -166,9 +185,6 @@ class GithubFileError extends Error {
     }
 }
 
-// a file that several parts ask for at once is downloaded once
-const downloads = new Map();
-
 async function fetchFromGithub(github) {
     const key = getKey(github);
     const commit = await checkRepo(github.repo);
@@ -180,7 +196,7 @@ async function fetchFromGithub(github) {
     if (!downloads.has(key)) {
         downloads.set(key, (async () => {
             // a file of a known commit never changes, and all files of a run come from the same commit
-            const url = `${GITHUB_RAW_BASE_URL}/${repoOf(github)}/${commit || 'main'}/${github.file}`;
+            const url = `${GITHUB_RAW_BASE_URL}/${repoName(github.repo)}/${commit || 'main'}/${github.file}`;
             let data;
             try {
                 ({ data } = await axios.get(url));
