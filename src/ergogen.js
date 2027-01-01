@@ -43,8 +43,9 @@ const checkEngine = (config, logger) => {
     }
 }
 
-// The units, points, outlines and pcbs (their parts placed). A run that would show nothing (every outline a hidden
-// "_" one, no pcbs) is made again in debug mode, which shows everything.
+// The units, points, outlines and pcbs (their parts placed), and whether they were made in debug mode: {results,
+// debug}. A run that would show nothing (every outline a hidden "_" one, no pcbs) is made again in debug mode, which
+// shows everything.
 const basic = async (raw, debug = false, logger = () => {}, options = {}) => {
     const config = readConfig(raw, logger)
     // the config's text as given: what a host sent along with it (config.raw), or the text itself; none for an object
@@ -86,21 +87,16 @@ const basic = async (raw, debug = false, logger = () => {}, options = {}) => {
     const empty = !visible(results.outlines) && !visible(results.pcbs)
     if (!debug && empty) {
         logger('Output would be empty, rerunning in debug mode...')
-        const shown = await basic(raw, true, () => {}, options)
-        inDebug.add(shown)
-        return shown
+        return basic(raw, true, () => {}, options)
     }
-    if (debug) inDebug.add(results)
-    return results
+    return {results, debug}
 }
 
-// the results made in debug mode, which show the "_" pcbs too
-const inDebug = new WeakSet()
-
 // The "_" pcbs, like the "_" outlines and cases, are for the others to use (their footprints for the cases' cuts, the
-// assemblies' boards) and left out of what is shown, but in debug mode
-const hidePrivate = results => {
-    if (inDebug.has(results)) return results
+// assemblies' boards) and left out of what is shown, but in debug mode: a run's results ({results, debug}, as basic
+// gives them), shown
+const hidePrivate = ({results, debug}) => {
+    if (debug) return results
     for (const part of ['outlines', 'pcbs', 'cases'])
         for (const name of Object.keys(results[part] || {})) if (name.startsWith('_')) delete results[part][name]
     // the units, which every run needs (the cases' and assemblies' expressions), are shown in debug mode only
@@ -192,20 +188,21 @@ const kicadProjects = async (results, logger) => {
 // Everything: what processBasic makes, then each pcb's KiCad preview board, the KiCad projects when asked for (a
 // config with is_preview: false), the cases and the assemblies
 const process = async (raw, debug = false, logger = () => {}, options = {}) => {
-    const results = await basic(raw, debug, logger, options)
+    const run = await basic(raw, debug, logger, options)
+    const {results} = run
 
     logger('Preview PCBs...')
     const previews = await pcbs_preview_lib.parse(results.config, results.pcbs, results.errors)
     for (const [name, preview] of Object.entries(previews)) {
         results.pcbs[name].preview = {kicad_pcb: preview.kicad_pcb}
     }
-    results.demo = io.twodee(points_lib.visualize(results.points, results.units), inDebug.has(results))
+    results.demo = io.twodee(points_lib.visualize(results.points, results.units), run.debug)
 
     if (results.canonical?.is_preview === false) await kicadProjects(results, logger)
 
     if ((options.skip || []).includes('cases')) {
         logger('Leaving out the cases and the assemblies, as asked')
-        return hidePrivate(results)
+        return hidePrivate(run)
     }
 
     logger('Modeling cases...')
@@ -218,7 +215,7 @@ const process = async (raw, debug = false, logger = () => {}, options = {}) => {
         logger('Stacking assemblies...')
         results.assemblies = assemblies_lib.parse(results.config.assemblies, results.cases, results.pcbs, units_lib.parse(results.config), results.errors, results.points)
     }
-    return hidePrivate(results)
+    return hidePrivate(run)
 }
 
 // Upstream ergogen's footprint and template injection (JavaScript footprints). This fork's footprints are KiCad
