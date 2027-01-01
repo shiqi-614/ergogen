@@ -12,6 +12,19 @@ describe('Prepare', function() {
         }]}).should.deep.equal({root: [{a: {b: 1}}]})
     })
 
+    it('unnest: no key through __proto__, constructor or prototype', function() {
+        for (const key of ['__proto__.polluted', 'a.__proto__.b', 'constructor.prototype.x', 'a.constructor.polluted',
+            'prototype.x', 'a.prototype.b']) {
+            p.unnest.bind(this, {[key]: 1}).should.throw(`Key "${key}" can't be used`)
+            // at any depth
+            p.unnest.bind(this, {root: [{[key]: 1}]}).should.throw(`Key "${key}" can't be used`)
+        }
+        // a __proto__ key of its own, as JSON.parse (and so the server's body-parser) makes it
+        p.unnest.bind(this, JSON.parse('{"__proto__": {"polluted": 1}}')).should.throw(`Key "__proto__" can't be used`)
+        for (const name of ['polluted', 'b', 'x']) should.equal(({})[name], undefined)
+        should.equal(Object.polluted, undefined)
+    })
+
     it('extend', function() {
         p.extend('something', undefined).should.equal('something')
         should.equal(p.extend('something', '$unset'), undefined)
@@ -127,5 +140,14 @@ describe('Prepare', function() {
                 $args: ['in"jection']
             }
         }).should.throw('valid')
+
+        // a key the replacements make is checked as unnest checks the config's
+        p.parameterize.bind(this, {
+            decl: {
+                PAR: {polluted: 1},
+                $params: ['PAR'],
+                $args: ['__proto__']
+            }
+        }).should.throw(`Key "__proto__" can't be used`)
     })
 })

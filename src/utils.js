@@ -70,7 +70,23 @@ exports.pointOnModule = (modulePoint, footprintWhere = {}) => {
     return point
 }
 
+// No part of a key, or of a path to one ($extends, {{...}}, a filter's keys), can be one of these: from the config's
+// own objects they lead to what every object shares (Object.prototype, the Object function), and a server runs every
+// config in one process. The error is a config error as assert.js makes them (it needs this file, so it can't be
+// used here), which the server answers 400 with its message.
+const unsafe = ['__proto__', 'constructor', 'prototype']
+const checkKey = exports.checkKey = key => {
+    const part = key.split('.').find(level => unsafe.includes(level))
+    if (part === undefined) return
+    const error = new Error(`Key "${key}" can't be used: "${part}" would reach past the config, into what every object shares!`)
+    error.code = 'ERR_INVALID_ARG_VALUE'
+    error.argumentName = key
+    error.argumentValue = part
+    throw error
+}
+
 const deep = exports.deep = (obj, key, val) => {
+    checkKey(key)
     const levels = key.split('.')
     const last = levels.pop()
     let step = obj

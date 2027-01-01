@@ -126,6 +126,8 @@ exports.parameterize = config => traverse(config, config, [], (target, key, val,
     } catch (ex) {
         throw new Error(`Replacements didn't lead to a valid JSON object at "${breadcrumbs}"! ` + ex)
     }
+    // the replacements can make keys, after unnest has checked the config's (u.deep): the same check for them
+    traverse(val, val, [], (target, key) => u.checkKey(key))
 
     delete val.$params
     delete val.$args
