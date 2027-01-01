@@ -82,18 +82,21 @@ const allFootprints = previews => {
     return footprints
 }
 
+// The fields only some kinds of part take, and those kinds (what:), in the order a part's are checked
+const KIND_FIELDS = {
+    fold: ['outline', 'pcb'], upright: ['outline'],
+    plate: ['shell'], web: ['shell'], wall: ['shell'], out: ['shell'], drop: ['shell'], floor: ['shell'], close: ['shell'],
+    thickness: ['floor'], inset: ['floor'],
+}
+
 // A part's settings, checked; a string part ("+outline_name") is a shorthand first
 const readPart = (part, qname, outlines, solids, units) => {
     if (a.type(part)() === 'string') part = o.operation(part, {outline: Object.keys(outlines), case: Object.keys(solids)}, ['case', 'outline'])
     a.unexpected(part, qname, ['what', 'name', 'extrude', 'shift', 'rotate', 'operation', 'expand', 'layers', 'side', 'cut', 'asym',
-        'fold', 'upright', 'plate', 'web', 'wall', 'out', 'drop', 'floor', 'close', 'thickness', 'inset'])
+        ...Object.keys(KIND_FIELDS)])
     const what = a.in(part.what || 'outline', `${qname}.what`, ['outline', 'case', 'pcb', 'shell', 'floor'])
-    const allowed = {
-        outline: ['fold', 'upright'], pcb: ['fold'], case: [], shell: ['plate', 'web', 'wall', 'out', 'drop', 'floor', 'close'],
-        floor: ['thickness', 'inset'],
-    }[what]
-    for (const key of ['fold', 'upright', 'plate', 'web', 'wall', 'out', 'drop', 'floor', 'close', 'thickness', 'inset']) {
-        a.assert(part[key] === undefined || allowed.includes(key), `Field "${qname}.${key}" is not for a part that is what: ${what}!`)
+    for (const [key, kinds] of Object.entries(KIND_FIELDS)) {
+        a.assert(part[key] === undefined || kinds.includes(what), `Field "${qname}.${key}" is not for a part that is what: ${what}!`)
     }
     if (what === 'pcb' && part.fold !== undefined) a.sane(part.fold, `${qname}.fold`, 'boolean')()
     if (what === 'outline' && part.fold !== undefined) {
