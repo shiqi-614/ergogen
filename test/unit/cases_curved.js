@@ -143,6 +143,38 @@ describe('Cases, curved', function() {
         ;(plain - solidOf(wasm, byFootprint.cases.right.stl).volume()).should.be.closeTo(4 * 14 * 14 * 3, 1)
     })
 
+    // what the branches of buildCase made at 132310d, as the sha256 of each case's STL and of its parts' JSON: each folded
+    // outline region and footprint with its key (fold: true), an outline folded with a point (fold: <point>; with
+    // upright: true only moved to it and turned about z; its rotate not taken either way), a floor inset, each mirrored
+    it('makes what it made of fold: true, fold: <point>, upright and a floor\'s inset, mirrored too', async function() {
+        const sha = data => require('crypto').createHash('sha256').update(data).digest('hex').slice(0, 16)
+        const hole = {fold: true, extrude: 10, shift: [0, 0, -5], operation: 'subtract'}
+        const post = {what: 'outline', name: 'post', extrude: 3, shift: [1, 2, -4], rotate: [0, 0, 10]}
+        const {cases} = await made({
+            right: [shell, {what: 'outline', name: 'keys', ...hole}, {what: 'pcb', name: '/^right\\.footprints\\.keys/', layers: ['F.CrtYd'], ...hole}],
+            right_posts: [shell, {...post, fold: 'matrix_a_r0'}, {...post, fold: 'matrix_b_r1', upright: true}],
+            right_floor: [{what: 'floor', name: 'right', thickness: 2, inset: 1.5}],
+            left: {mirror: {from: 'right'}},
+            left_posts: {mirror: {from: 'right_posts'}},
+            left_floor: {mirror: {from: 'right_floor'}},
+        }, {
+            outlines: {keys: [{what: 'rectangle', where: true, size: [14, 14]}], post: [{what: 'circle', where: 'matrix_a_r0', radius: 2}]},
+            pcbs: {
+                right: {outlines: {main: {outline: 'keys'}}, footprints: {keys: {what: {github: {repo: 'test/curved', file: 'key.kicad_mod'}}, where: '/^matrix_/'}}},
+                left: {mirror: {from: 'right'}},
+            },
+        })
+        Object.fromEntries(Object.entries(cases).map(([name, made]) => [name, [sha(made.stl), sha(JSON.stringify(made.parts))]]))
+            .should.deep.equal({
+                right: ['c5baa27af7a7a62c', 'd57411a41d734016'],
+                right_posts: ['c00528a77ac386bf', '42f0db40733da1f3'],
+                right_floor: ['295c9937dd3bd73a', '02439955882b665b'],
+                left: ['434756053e7b0ed2', '0b3bc399e5f41ce1'],
+                left_posts: ['f67ef49334899f01', '42dab4dcb4ffa569'],
+                left_floor: ['4e2ade5ee7e99a45', 'c4ca4dd21f16cc52'],
+            })
+    })
+
     it('mirrors a curved case with the other half\'s keys', async function() {
         const {cases} = await made({right: [shell], left: {mirror: {from: 'right'}}})
         const [right, left] = [solidOf(wasm, cases.right.stl), solidOf(wasm, cases.left.stl)]
@@ -196,6 +228,21 @@ describe('Cases, curved', function() {
         const results = await ergogen.process(config({right: [shell, {what: 'outline', name: 'keys', fold: true, rotate: [0, 0, 5], extrude: 1}]}), true, () => {}, {tolerant: true})
         Object.values(results.errors).join(' ').should.match(/rotate/)
         await ergogen.process(config({right: [{...shell, plate: 'thick'}]}), true).should.be.rejected
+    })
+
+    it('says which fields a part of each kind takes, the first it does not take in the order they are checked', async function() {
+        const refused = {
+            'Unexpected key "colour" within field "cases.right.0"!': {name: 'keys', colour: 'red'},
+            'Field "cases.right.0.what" should be one of [outline, case, pcb, shell, floor]!': {what: 'nope', name: 'keys'},
+            'Field "cases.right.0.fold" is not for a part that is what: floor!': {what: 'floor', name: 'x', plate: 2, fold: true},
+            'Field "cases.right.0.plate" is not for a part that is what: outline!': {name: 'keys', plate: 3},
+            'Field "cases.right.0.upright" is not for a part that is what: pcb!': {what: 'pcb', name: 'x', upright: true},
+            'Field "cases.right.0.fold" should be of type boolean!': {what: 'pcb', name: 'x', fold: 'matrix_a_r0'},
+            'Field "cases.right.0.fold" should be true or a point\'s name!': {name: 'keys', fold: 5},
+            'Field "cases.right.0.upright" needs fold: <point>!': {name: 'keys', upright: true},
+            'Field "cases.right.0.upright" should be of type boolean!': {name: 'keys', fold: 'matrix_a_r0', upright: 'yes'},
+        }
+        for (const [message, part] of Object.entries(refused)) await ergogen.process(config({right: [part]}), true).should.be.rejectedWith(message)
     })
 
     it('folds an assembly\'s pcb with its keys: every footprint\'s place and fold', async function() {

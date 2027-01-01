@@ -34,4 +34,29 @@ describe('Cases, in a run that is neither debug nor tolerant', function() {
         Object.keys(debug.cases).should.have.members(['base', '_spacer'])
         debug.units.wall.should.equal(2)
     })
+
+    it('makes a run that would show nothing again in debug mode, and gives all of that', async function() {
+        // every outline a "_" one, and no pcbs
+        const hidden = {points: config.points, outlines: {_board: config.outlines._board}}
+        for (const results of [await ergogen.process(hidden, false), await ergogen.processBasic(hidden, false)]) {
+            results.outlines.should.have.property('_board')
+            results.outlines._board.should.have.property('svg')
+            results.should.have.property('units')
+            results.demo.should.have.property('svg')
+        }
+        // a run that shows something is not
+        const plain = await ergogen.process(config, false)
+        plain.demo.should.not.have.property('svg')
+        plain.outlines.plate.should.not.have.property('svg')
+    })
+
+    it('says an outline whose lines close into no shape has nothing to extrude', async function() {
+        // two squares stacked, their edges along a stretch of one line: simplified, the lines close into nothing
+        const square = at => ({what: 'polygon', points: [{shift: at}, {shift: [10, 0]}, {shift: [0, 10]}, {shift: [-10, 0]}]})
+        await ergogen.process({
+            points: {zones: {matrix: {}}},
+            outlines: {funnel: [square([0, 0]), {...square([5, 10]), operation: 'stack'}]},
+            cases: {base: [{name: 'funnel', extrude: 1}]},
+        }).should.be.rejectedWith('Outline "funnel" (cases.base.0.name) has lines but no closed shape, so there is nothing to extrude!')
+    })
 })
