@@ -22,6 +22,27 @@ describe('Utils', function() {
         should.equal(u.deep(obj, 'non.existent.key'), undefined)
     })
 
+    it('deep: no key through __proto__, constructor or prototype', function() {
+        for (const [key, part] of [
+            ['__proto__.polluted.x', '__proto__'],
+            ['a.__proto__.polluted.x', '__proto__'],
+            ['constructor.prototype.polluted.x', 'constructor'],
+            ['a.constructor.polluted.x', 'constructor'],
+            ['prototype.polluted.x', 'prototype'],
+            ['a.prototype.polluted.x', 'prototype'],
+        ]) {
+            const obj = {}
+            // neither set nor read (which makes the levels it misses): a config error that names the key and the part
+            for (const args of [[key, 1], [key]]) {
+                expect(() => u.deep(obj, ...args)).to.throw(`Key "${key}" can't be used: "${part}"`)
+                    .with.property('code', 'ERR_INVALID_ARG_VALUE')
+            }
+            obj.should.deep.equal({})
+        }
+        should.equal(({}).polluted, undefined)
+        should.equal(Object.polluted, undefined)
+    })
+
     it('template', function() {
         u.template('arst').should.equal('arst')
         u.template('{arst}}').should.equal('{arst}}')
