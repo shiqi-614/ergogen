@@ -157,26 +157,28 @@ const pinRule = (names, pins, lineRe, connector, known) => {
     return (i, j) => names[i] in fixed ? fixed[names[i]] === j : !pins[j].net
 }
 
-// One pcb's harness. results: ergogen's (debug) results, the cases skipped or not; spec as above.
-const harness = exports.harness = (results, pcbName, spec = {}) => {
-    const pcb = results.pcbs[pcbName]
-    const top = results.units.boardTop ?? 0
-    const lineRe = new RegExp(spec.lines || '^(row|col)')
-    const atRe = spec.at && new RegExp(spec.at)
-    const connectors = new Set(Object.keys(spec.leads || {}))
-    const [factor, margin] = spec.slack || [1.5, 10]
-    const service = spec.service || 0
-    // each placed footprint's point: the keys' parts by the references the preview gives them, the others by name
+// The pcb's footprints on its preview board that are placed on a point (the keys' parts known by the references the
+// preview gives them, the others by name), with each one's point (pointOf, by reference) and board (boardOf: its
+// point's name), and where a place on one is in 3D: in3d(f, [x, y], z), z over the board's top, moved by the point's
+// fold; padAt(f, pad), on the board's top or bottom face (a through hole's wire on the bottom)
+const placedFootprints = (pcb, top) => {
     const pointOf = {}
     for (const [name, fp] of Object.entries(pcb.footprints)) {
         const part = role(name)
         pointOf[part ? part + fp.point.meta.index : name] = fp.point
     }
     const footprints = readBoard(pcb.preview.kicad_pcb).filter(f => pointOf[f.ref])
-    // a pad in 3D: on the board's top or bottom face (a through hole's wire on the bottom), moved by its point's fold
     const in3d = (f, [x, y], z) => curve.apply(curve.foldOf(pointOf[f.ref]), [x, y, top + z])
     const padAt = (f, pad) => in3d(f, pad.at, pad.front ? 0 : -BOARD)
     const boardOf = f => pointOf[f.ref].meta.name
+    return {footprints, pointOf, boardOf, in3d, padAt}
+}
+
+// The pcb's boards in 3D: know(name, point) notes a board by a point on it (its first one counts), and
+// segments(names, at) gives the wires of a chain through known boards (in that order, at: where it is on each), each
+// straight from board to board with what a cable or a flex strip between the two has to span: how far apart their
+// middles are, their angle and the least gap between their edges
+const boardsOf = (pcb, top) => {
     // the boards' edges (the outline loop each key's point is in), for the gaps; each board's normal
     const loops = m.model.findChains(pcb.outlines.raw).map(c => m.chain.toKeyPoints(c, 0.5))
     const inside = (loop, [x, y]) => loop.reduce((odd, [x1, y1], i) => {
@@ -184,7 +186,7 @@ const harness = exports.harness = (results, pcbName, spec = {}) => {
         return (y1 > y) !== (y2 > y) && x < x1 + (y - y1) * (x2 - x1) / (y2 - y1) ? !odd : odd
     }, false)
     const boards = {}
-    const boardInfo = (name, point) => boards[name] || (boards[name] = (() => {
+    const know = (name, point) => boards[name] || (boards[name] = (() => {
         const loop = loops.find(l => inside(l, [point.x, point.y])) || []
         const F = curve.foldOf(point)
         return {
@@ -200,68 +202,95 @@ const harness = exports.harness = (results, pcbName, spec = {}) => {
         for (const p of A.edge) for (const q of B.edge) gap = Math.min(gap, dist(p, q))
         return {apart: dist(A.middle, B.middle), angle: Math.acos(Math.min(1, cos)) * DEG, gap}
     }
-    // each line's boards: the middle of its pads on each (a key's board known by its switch's point first: its other
-    // parts' points are moved from it), not counting the leads' connectors, whose pins are where the leads end
-    for (const f of footprints) if (/^SW\d+$/.test(f.ref)) boardInfo(boardOf(f), pointOf[f.ref])
-    const lines = {}
-    for (const f of footprints.filter(g => !connectors.has(g.ref) && (!atRe || atRe.test(g.ref)))) for (const pad of f.pads) {
-        if (!pad.net || !lineRe.test(pad.net)) continue
-        const board = boardOf(f)
-        boardInfo(board, pointOf[f.ref])
-        const line = lines[pad.net] = lines[pad.net] || {}
-        ;(line[board] = line[board] || []).push(padAt(f, pad))
+    const segments = (names, at) => names.slice(1).map((to, k) =>
+        ({from: names[k], to, straight: dist(at[k], at[k + 1]), ...pair(names[k], to)}))
+    return {know, segments}
+}
+
+// The lines a connector (its footprint f) takes: of those no connector before took (taken), the ones whose nets
+// netRe matches. Each line's chain through its boards and its lead from there to a pin, as harness gives them but the
+// cut lengths.
+const leadsOf = (f, netRe, lines, taken, {spec, lineRe, in3d, padAt, segments}) => {
+    const connector = f.ref
+    const exit = (spec.exit || {})[connector]
+    const pins = pinsOf(f.pads)
+    // the connector's pins, where their wires leave the plug
+    const pinAt = pins.map(pad => {
+        if (!exit) return padAt(f, pad)
+        const [lx, ly] = [pad.at[0], pad.at[1]]
+        const pin = f.flat([0, 0]), dx = f.flat([exit[0], exit[1]])
+        return in3d(f, [lx + dx[0] - pin[0], ly + dx[1] - pin[1]], exit[2])
+    })
+    const names = Object.keys(lines).filter(n => new RegExp(netRe).test(n) && !taken.has(n)).sort()
+    if (names.length > pins.length) throw new Error(`harness: ${names.length} lines for the ${pins.length} pins of "${connector}"`)
+    const ats = names.map(n => Object.values(lines[n]).map(mid))
+    const allowed = pinRule(names, pins, lineRe, connector, n => n in lines)
+    let routes
+    try { routes = route(ats, pinAt, spec.lead_from, allowed) } catch (error) {
+        if (error.line === undefined) throw error
+        throw new Error(`harness: "${connector}" has no pin on no net left for ${names[error.line]}`)
     }
-    // the connectors' pins, where their wires leave the plug
-    const taken = new Set(), out = []
-    const chainOf = name => {
-        const names = Object.keys(lines[name]), at = names.map(b => mid(lines[name][b]))
-        const path = shortestPath(names.length, (i, j) => dist(at[i], at[j]), () => 0)
-        return {...path, boards: path.order.map(i => names[i]), at: path.order.map(i => at[i])}
-    }
-    for (const [connector, netRe] of Object.entries(spec.leads || {})) {
-        const f = footprints.find(g => g.ref === connector)
-        if (!f) throw new Error(`harness: no footprint "${connector}" on pcb "${pcbName}"`)
-        const exit = (spec.exit || {})[connector]
-        const pins = pinsOf(f.pads)
-        const pinAt = pins.map(pad => {
-            if (!exit) return padAt(f, pad)
-            const [lx, ly] = [pad.at[0], pad.at[1]]
-            const pin = f.flat([0, 0]), dx = f.flat([exit[0], exit[1]])
-            return in3d(f, [lx + dx[0] - pin[0], ly + dx[1] - pin[1]], exit[2])
-        })
-        const names = Object.keys(lines).filter(n => new RegExp(netRe).test(n) && !taken.has(n)).sort()
-        if (names.length > pins.length) throw new Error(`harness: ${names.length} lines for the ${pins.length} pins of "${connector}"`)
-        const ats = names.map(n => Object.values(lines[n]).map(mid))
-        const allowed = pinRule(names, pins, lineRe, connector, n => n in lines)
-        let routes
-        try { routes = route(ats, pinAt, spec.lead_from, allowed) } catch (error) {
-            if (error.line === undefined) throw error
-            throw new Error(`harness: "${connector}" has no pin on no net left for ${names[error.line]}`)
-        }
-        routes.forEach((r, i) => {
-            const n = names[i], on = Object.keys(lines[n])
-            taken.add(n)
-            const boards = r.order.map(j => on[j]), at = r.order.map(j => ats[i][j])
-            out.push({line: n, connector, pin: pins[r.pin].num, boards, leadBoard: on[r.board], lead: r.lead,
-                segments: boards.slice(1).map((b, k) => ({from: boards[k], to: b, straight: dist(at[k], at[k + 1]), ...pair(boards[k], b)}))})
-        })
-    }
-    for (const n of Object.keys(lines).filter(n => !taken.has(n) && Object.keys(lines[n]).length > 1).sort()) {
-        const c = chainOf(n)
-        out.push({line: n, boards: c.boards,
-            segments: c.boards.slice(1).map((b, k) => ({from: c.boards[k], to: b, straight: dist(c.at[k], c.at[k + 1]), ...pair(c.boards[k], b)}))})
-    }
+    return routes.map((r, i) => {
+        const line = names[i], on = Object.keys(lines[line])
+        const boards = r.order.map(j => on[j]), at = r.order.map(j => ats[i][j])
+        return {line, connector, pin: pins[r.pin].num, boards, leadBoard: on[r.board], lead: r.lead, segments: segments(boards, at)}
+    })
+}
+
+// The harness's wires cut: each its straight length with the slack (times factor, plus margin), a lead the service
+// length on top; and each line as one wire through its boards instead: its cut, its ends stripped by half the margin,
+// and where its insulation is opened at each board between
+const withCuts = (wires, factor, margin, service) => {
     const cut = s => s * factor + margin
-    for (const l of out) {
+    for (const l of wires) {
         for (const s of l.segments) s.cut = cut(s.straight)
         if (l.lead !== undefined) l.leadCut = cut(l.lead) + service
-        // or one wire through the line's boards in that order: its ends stripped by half the margin, its insulation
-        // opened at each board between
         let at = margin / 2
         l.wire = {cut: cut(l.segments.reduce((s, g) => s + g.straight, 0)),
             opened: l.segments.slice(0, -1).map(g => at += g.straight * factor)}
     }
-    return out
+    return wires
+}
+
+// One pcb's harness. results: ergogen's (debug) results, the cases skipped or not; spec as above.
+const harness = exports.harness = (results, pcbName, spec = {}) => {
+    const pcb = results.pcbs[pcbName]
+    const top = results.units.boardTop ?? 0
+    const lineRe = new RegExp(spec.lines || '^(row|col)')
+    const atRe = spec.at && new RegExp(spec.at)
+    const connectors = new Set(Object.keys(spec.leads || {}))
+    const [factor, margin] = spec.slack || [1.5, 10]
+    const service = spec.service || 0
+    const {footprints, pointOf, boardOf, in3d, padAt} = placedFootprints(pcb, top)
+    const boards = boardsOf(pcb, top)
+    // each line's boards: the middle of its pads on each (a key's board known by its switch's point first: its other
+    // parts' points are moved from it), not counting the leads' connectors, whose pins are where the leads end
+    for (const f of footprints) if (/^SW\d+$/.test(f.ref)) boards.know(boardOf(f), pointOf[f.ref])
+    const lines = {}
+    for (const f of footprints.filter(g => !connectors.has(g.ref) && (!atRe || atRe.test(g.ref)))) for (const pad of f.pads) {
+        if (!pad.net || !lineRe.test(pad.net)) continue
+        const board = boardOf(f)
+        boards.know(board, pointOf[f.ref])
+        const line = lines[pad.net] = lines[pad.net] || {}
+        ;(line[board] = line[board] || []).push(padAt(f, pad))
+    }
+    const taken = new Set(), wires = []
+    for (const [connector, netRe] of Object.entries(spec.leads || {})) {
+        const f = footprints.find(g => g.ref === connector)
+        if (!f) throw new Error(`harness: no footprint "${connector}" on pcb "${pcbName}"`)
+        for (const lead of leadsOf(f, netRe, lines, taken, {spec, lineRe, in3d, padAt, segments: boards.segments})) {
+            taken.add(lead.line)
+            wires.push(lead)
+        }
+    }
+    // the other lines on more than one board: their chains, the shortest path through their boards
+    for (const line of Object.keys(lines).filter(n => !taken.has(n) && Object.keys(lines[n]).length > 1).sort()) {
+        const names = Object.keys(lines[line]), at = names.map(b => mid(lines[line][b]))
+        const {order} = shortestPath(names.length, (i, j) => dist(at[i], at[j]), () => 0)
+        const chain = order.map(i => names[i])
+        wires.push({line, boards: chain, segments: boards.segments(chain, order.map(i => at[i]))})
+    }
+    return withCuts(wires, factor, margin, service)
 }
 
 exports._internals = {shortestPath, assign, route, pinsOf, pinRule}
