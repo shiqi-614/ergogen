@@ -42,12 +42,6 @@ const typeCheck = exports.typeCheck = (val, name, _type) => {
 }
 
 
-const normalizeValue = exports.normalizeValue = (val, name, _type) => units => {
-    typeCheck(val, name, _type); 
-    if (_type === 'number') return mathnum(val)(units); 
-    return val; 
-};
-
 const unexpected = exports.unexpected = (obj, name, expected) => {
     const sane_obj = sane(obj, name, 'object')();
     for (const key of Object.keys(sane_obj)) {

@@ -194,13 +194,6 @@ if (results.pcbs) {
     }
 }
 
-if (results.zipBuffer) {
-    console.log("save kicad project");
-    const abs = path.join(args.o, 'ergocai.zip')
-    fs.writeFileSync(abs, results.zipBuffer);
-
-}
-
 // goodbye
 
 console.log('Done.')

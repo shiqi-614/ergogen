@@ -94,24 +94,20 @@ const convertOne = (item, kind) => {
     return converter(item)
 }
 
-// the layers a part's shapes are drawn on, when a case part asks for none
-const DRAWING_LAYERS = ['CrtYd', 'Dwgs.User', 'Fab', 'Cu', 'SilkS', 'Edge.Cuts']
 const listOf = value => Array.isArray(value) ? value : [value]
-const onDrawingLayer = item => [...('layer' in item ? listOf(item.layer) : []), ...('layers' in item ? listOf(item.layers) : [])]
-    .some(layer => DRAWING_LAYERS.some(suffix => layer.endsWith(suffix)))
 
 // the parts of a footprint that have a shape (a pad's is its shape property)
 const SHAPED = new Set(['fp_line', 'fp_circle', 'pad', 'fp_arc', 'fp_poly', 'fp_rect'])
 
 // A footprint's shapes on the layers asked for (a case part's layers, taken as they are, so a footprint can draw
-// what a case needs on any layer, Eco2.User say), or on the drawing layers: [paths, models]
-exports.convert = (footprint, filterLayers = null) => {
-    const asked = filterLayers && listOf(filterLayers)
+// what a case needs on any layer, Eco2.User say): [paths, models]
+exports.convert = (footprint, filterLayers) => {
+    const asked = listOf(filterLayers)
     const onAskedLayer = item => item.layer ? asked.includes(item.layer) : item.layers ? asked.some(x => item.layers.includes(x)) : false
     let shapes = {}
     for (const [kind, value] of Object.entries(footprint)) {
         if (!SHAPED.has(kind)) continue
-        const converted = listOf(value).filter(asked ? onAskedLayer : onDrawingLayer).flatMap(item => convertOne(item, kind))
+        const converted = listOf(value).filter(onAskedLayer).flatMap(item => convertOne(item, kind))
         shapes = {...shapes, ...Object.assign({}, ...converted)}
     }
     const paths = {}, models = {}

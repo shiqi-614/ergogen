@@ -15,7 +15,7 @@ const toTheBack = shape => {
 // A maker of the footprint's shape: each call a fresh copy, with what bounds it. A mounting hole, or a footprint that
 // draws nothing but circles on the layers (a hole drawn on Dwgs.User), is bounded by its own shape, so its cut can
 // stay round (cases.js takes its largest circle).
-exports.parse = async (footprintConfig, filterLayers = null) => {
+exports.parse = async (footprintConfig, filterLayers) => {
     const kicadMod = await fetchKicadMod(footprintConfig.what)
     const [paths, models] = kicad_shape_converter.convert(kicadMod.footprint, filterLayers)
     return () => {
