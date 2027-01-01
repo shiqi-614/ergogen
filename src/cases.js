@@ -228,6 +228,135 @@ const combine = (result, solid, operation) => {
     return next
 }
 
+// A solid shifted, then moved by a fold (curve.foldOf's or uprightFold's); the solid given is used up
+const moved = (solid, shift, fold) => {
+    const shifted = solid.translate(shift)
+    solid.delete()
+    const placed = shifted.transform(fold)
+    shifted.delete()
+    return placed
+}
+
+// What buildCase reports of a part: which it is, the name it picked, how it was made (an extrusion's height, expanded
+// by how much) and moved, how many things it matched and the outline it extruded
+const record = (partName, part, {name, extrude = null, expand = 0, matched = 1, outline = null}) => ({part: partName,
+    what: part.what, name, operation: part.operation, extrude, expand, shift: part.shift, rotate: part.rotate, matched, outline})
+
+// An outline or pcb part: the shapes its name picks, extruded. With fold: true each goes into 3D with the key it is on
+// (a footprint's cut with its point), with fold: <point> the whole part with that point.
+const extrudedPart = async (part, qname, {wasm, mirrored, sources, units, result}) => {
+    const extrude = a.sane(part.raw.extrude || 1, `${qname}.extrude`, 'number')(units)
+    const expand = a.sane(part.raw.expand || 0, `${qname}.expand`, 'number')(units)
+    a.sane(part.raw.name, `${qname}.name`, 'string')()
+    // an outline part is on one half: the source's (asym: source) is left off the mirrored case, the clone's
+    // off the case itself
+    if (part.what === 'outline' && part.asym === (mirrored ? 'source' : 'clone')) return null
+    const {name, shapes} = await partShapes(wasm, part, qname, mirrored ? {...sources, outlines: sources.mirrored} : sources,
+        part.raw.layers || ['F.CrtYd'], expand, mirrored)
+    const pieces = [], extruded = []
+    const folded = part.raw.fold === true
+    a.assert(!folded || part.rotate.every(v => v === 0), `Field "${qname}.rotate" can't turn a part with fold: true (each footprint goes its own way)!`)
+    for (const {key, outline, point} of shapes) {
+        if (folded && part.what === 'outline') {
+            // every separate shape with the key it is on
+            const regions = manifold.regions(wasm, outline)
+            for (const region of regions) {
+                const key = keyUnder(region, sources.points, mirrored)
+                if (key) pieces.push(moved(region.extrude(extrude), part.shift, curve.foldOf(key)))
+                region.delete()
+            }
+            if (regions.length) extruded.push(outline)
+            continue
+        }
+        let piece = manifold.extrude(wasm, outline, extrude)
+        // shifted in the key's flat frame, then folded with it
+        if (piece && folded) piece = moved(piece, part.shift, curve.foldOf(point))
+        if (piece) {
+            pieces.push(piece)
+            extruded.push(outline)
+        } else if (part.what === 'outline' && m.measure.modelExtents(outline)) {
+            // lines that don't close into a shape are a mistake: the cut would just be missing
+            pieces.forEach(p => p.delete())
+            if (result) result.delete()
+            throw new Error(`Outline "${key}" (${qname}.name) has lines but no closed shape, so there is nothing to extrude!`)
+        }
+    }
+    const report = {name, extrude, expand, matched: pieces.length, outline: extruded.length === 0 ? null
+        : extruded.length === 1 ? extruded[0] : {models: Object.fromEntries(extruded.map((shape, i) => [i, shape]))}}
+    if (pieces.length === 0) return {report}
+    const solid = pieces.length === 1 ? pieces[0] : wasm.Manifold.union(pieces)
+    if (pieces.length > 1) pieces.forEach(p => p.delete())
+    if (folded) return {report, solid, placed: true}
+    if (part.what === 'outline' && part.raw.fold !== undefined) {
+        const name = mirrored ? anchor_mirror(part.raw.fold) : part.raw.fold
+        const point = a.in(name, `${qname}.fold`, Object.keys(sources.points)) && sources.points[name]
+        return {report, solid: moved(solid, part.shift, part.raw.upright ? uprightFold(point) : curve.foldOf(point)), placed: true}
+    }
+    return {report, solid, height: extrude}
+}
+
+// A shell part: the plates and walls round the keys its name picks (shell.js)
+const shellPart = (part, qname, {wasm, mirrored, sources, units}) => {
+    const pattern = a.sane(part.raw.name, `${qname}.name`, 'string')()
+    const num = (key, fallback) => a.sane(part.raw[key] ?? fallback, `${qname}.${key}`, 'number')(units)
+    const options = {plate: num('plate', 3), web: num('web', 4), wall: num('wall', 2.5), out: num('out', 4), drop: num('drop', 10), floor: num('floor', 0),
+        close: num('close', 0)}
+    // the keys of this half, by their names on the source half
+    const pool = {}
+    for (const [pname, point] of Object.entries(sources.points)) {
+        if (pname.startsWith('mirror_') !== !!mirrored) continue
+        pool[mirrored ? pname.slice(7) : pname] = {name: pname, point}
+    }
+    const picked = matching(pool, pattern)
+    a.assert(picked.length > 0, `Field "${qname}.name" did not match any point!`)
+    // a key's own out and drop (key.shell), for the walls along its plate
+    const keys = picked.map(({value}) => {
+        const own = value.point.meta.shell
+        if (own === undefined) return value
+        const where = `points.${value.name}.shell`
+        a.unexpected(own, where, ['out', 'drop'])
+        const walls = {}
+        for (const [key, v] of Object.entries(own)) walls[key] = a.sane(v, `${where}.${key}`, 'number')(units)
+        return {...value, walls}
+    })
+    return {report: {name: pattern, matched: picked.length}, solid: shell_lib.build(wasm, keys, options)}
+}
+
+// A floor part: a plate the case its name gives stands on, thickness thick, its outline inset by inset
+const floorPart = (part, qname, {wasm, mirrored, sources, solids, units}) => {
+    const of = mirrored ? sources.mirrorOf[part.raw.name] : part.raw.name
+    a.assert(of !== undefined, `Field "${qname}.name" is "${part.raw.name}", which no case mirrors!`)
+    a.in(of, `${qname}.name`, Object.keys(solids))
+    const thickness = a.sane(part.raw.thickness ?? 3, `${qname}.thickness`, 'number')(units)
+    const inset = a.sane(part.raw.inset ?? 0, `${qname}.inset`, 'number')(units)
+    const footprint = shell_lib.footprint(wasm, solids[of])
+    a.assert(footprint, `The case "${of}" (${qname}.name) has nothing to stand on!`)
+    let section = footprint.section
+    if (inset) {
+        const inner = section.offset(-inset, 'Round', 2, 32)
+        section.delete()
+        section = inner
+    }
+    const plate = section.extrude(thickness)
+    const solid = plate.translate([0, 0, footprint.bottom - thickness])
+    plate.delete()
+    section.delete()
+    return {report: {name: of, extrude: thickness, expand: -inset}, solid}
+}
+
+// A case part: the case its name gives, made before this one
+const casePart = (part, qname, {solids}) => {
+    a.in(part.raw.name, `${qname}.name`, Object.keys(solids))
+    return {report: {name: part.raw.name}, solid: solids[part.raw.name].translate([0, 0, 0])}
+}
+
+// How each kind of part (what:) is made, from the part, its place in the config (for messages) and the case's
+// {wasm, mirrored, sources, solids, units, result} (result: the case so far). Each gives null when the part is not on
+// this half, or {report, solid, height, placed}: what record reports of it; its solid, none when it matched nothing;
+// its height when it is an extrusion from z = 0 (for the prism check); and placed when it is where it goes already
+// (folded into 3D), not to be shifted and turned again.
+const PART_KINDS = {outline: extrudedPart, pcb: extrudedPart, shell: shellPart, floor: floorPart, case: casePart}
+
 // One case's solid and what each of its parts made
 const buildCase = async (wasm, caseName, caseConfig, mirrored, sources, solids, units) => {
     const parts = a.sane(a.type(caseConfig)() === 'array' ? {...caseConfig} : caseConfig, `cases.${caseName}`, 'object')()
@@ -244,137 +373,16 @@ const buildCase = async (wasm, caseName, caseConfig, mirrored, sources, solids, 
             part.shift = [neg(part.shift[0]), part.shift[1], part.shift[2]]
             part.rotate = [part.rotate[0], neg(part.rotate[1]), neg(part.rotate[2])]
         }
-        let solid, partHeight = null
-
-        if (part.what === 'outline' || part.what === 'pcb') {
-            const extrude = partHeight = a.sane(part.raw.extrude || 1, `${qname}.extrude`, 'number')(units)
-            const expand = a.sane(part.raw.expand || 0, `${qname}.expand`, 'number')(units)
-            a.sane(part.raw.name, `${qname}.name`, 'string')()
-            // an outline part is on one half: the source's (asym: source) is left off the mirrored case, the clone's
-            // off the case itself
-            if (part.what === 'outline' && part.asym === (mirrored ? 'source' : 'clone')) continue
-            const {name, shapes} = await partShapes(wasm, part, qname, mirrored ? {...sources, outlines: sources.mirrored} : sources,
-                part.raw.layers || ['F.CrtYd'], expand, mirrored)
-            const pieces = [], extruded = []
-            const folded = part.raw.fold === true
-            a.assert(!folded || part.rotate.every(v => v === 0), `Field "${qname}.rotate" can't turn a part with fold: true (each footprint goes its own way)!`)
-            for (const {key, outline, point} of shapes) {
-                if (folded && part.what === 'outline') {
-                    // every separate shape with the key it is on
-                    const regions = manifold.regions(wasm, outline)
-                    for (const region of regions) {
-                        const key = keyUnder(region, sources.points, mirrored)
-                        if (!key) {
-                            region.delete()
-                            continue
-                        }
-                        const solid = region.extrude(extrude)
-                        const shifted = solid.translate(part.shift)
-                        pieces.push(shifted.transform(curve.foldOf(key)))
-                        solid.delete()
-                        shifted.delete()
-                        region.delete()
-                    }
-                    if (regions.length) extruded.push(outline)
-                    continue
-                }
-                let piece = manifold.extrude(wasm, outline, extrude)
-                if (piece && folded) {
-                    // shifted in the key's flat frame, then folded with it
-                    const shifted = piece.translate(part.shift)
-                    piece.delete()
-                    piece = shifted.transform(curve.foldOf(point))
-                    shifted.delete()
-                }
-                if (piece) {
-                    pieces.push(piece)
-                    extruded.push(outline)
-                } else if (part.what === 'outline' && m.measure.modelExtents(outline)) {
-                    // lines that don't close into a shape are a mistake: the cut would just be missing
-                    pieces.forEach(p => p.delete())
-                    if (result) result.delete()
-                    throw new Error(`Outline "${key}" (${qname}.name) has lines but no closed shape, so there is nothing to extrude!`)
-                }
-            }
-            made.push({part: partName, what: part.what, name, operation: part.operation, extrude, expand, shift: part.shift, rotate: part.rotate,
-                matched: pieces.length, outline: extruded.length === 0 ? null
-                    : extruded.length === 1 ? extruded[0] : {models: Object.fromEntries(extruded.map((shape, i) => [i, shape]))}})
-            // matching nothing, the part adds (or cuts) nothing
-            if (pieces.length === 0) continue
-            solid = pieces.length === 1 ? pieces[0] : wasm.Manifold.union(pieces)
-            if (pieces.length > 1) pieces.forEach(p => p.delete())
-            if (folded) {
-                prism.add({...part, shift: [0, 0, 1]}, null, result === null)
-                result = combine(result, solid, part.operation)
-                continue
-            }
-            if (part.what === 'outline' && part.raw.fold !== undefined) {
-                const name = mirrored ? anchor_mirror(part.raw.fold) : part.raw.fold
-                const point = a.in(name, `${qname}.fold`, Object.keys(sources.points)) && sources.points[name]
-                const shifted = solid.translate(part.shift)
-                solid.delete()
-                solid = shifted.transform(part.raw.upright ? uprightFold(point) : curve.foldOf(point))
-                shifted.delete()
-                prism.add({...part, shift: [0, 0, 1]}, null, result === null)
-                result = combine(result, solid, part.operation)
-                continue
-            }
-        } else if (part.what === 'shell') {
-            const pattern = a.sane(part.raw.name, `${qname}.name`, 'string')()
-            const num = (key, fallback) => a.sane(part.raw[key] ?? fallback, `${qname}.${key}`, 'number')(units)
-            const options = {plate: num('plate', 3), web: num('web', 4), wall: num('wall', 2.5), out: num('out', 4), drop: num('drop', 10), floor: num('floor', 0),
-                close: num('close', 0)}
-            // the keys of this half, by their names on the source half
-            const pool = {}
-            for (const [pname, point] of Object.entries(sources.points)) {
-                if (pname.startsWith('mirror_') !== !!mirrored) continue
-                pool[mirrored ? pname.slice(7) : pname] = {name: pname, point}
-            }
-            const picked = matching(pool, pattern)
-            a.assert(picked.length > 0, `Field "${qname}.name" did not match any point!`)
-            // a key's own out and drop (key.shell), for the walls along its plate
-            const keys = picked.map(({value}) => {
-                const own = value.point.meta.shell
-                if (own === undefined) return value
-                const where = `points.${value.name}.shell`
-                a.unexpected(own, where, ['out', 'drop'])
-                const walls = {}
-                for (const [key, v] of Object.entries(own)) walls[key] = a.sane(v, `${where}.${key}`, 'number')(units)
-                return {...value, walls}
-            })
-            solid = shell_lib.build(wasm, keys, options)
-            made.push({part: partName, what: part.what, name: pattern, operation: part.operation, extrude: null, expand: 0,
-                shift: part.shift, rotate: part.rotate, matched: picked.length, outline: null})
-        } else if (part.what === 'floor') {
-            const of = mirrored ? sources.mirrorOf[part.raw.name] : part.raw.name
-            a.assert(of !== undefined, `Field "${qname}.name" is "${part.raw.name}", which no case mirrors!`)
-            a.in(of, `${qname}.name`, Object.keys(solids))
-            const thickness = a.sane(part.raw.thickness ?? 3, `${qname}.thickness`, 'number')(units)
-            const inset = a.sane(part.raw.inset ?? 0, `${qname}.inset`, 'number')(units)
-            const footprint = shell_lib.footprint(wasm, solids[of])
-            a.assert(footprint, `The case "${of}" (${qname}.name) has nothing to stand on!`)
-            let section = footprint.section
-            if (inset) {
-                const inner = section.offset(-inset, 'Round', 2, 32)
-                section.delete()
-                section = inner
-            }
-            const plate = section.extrude(thickness)
-            solid = plate.translate([0, 0, footprint.bottom - thickness])
-            plate.delete()
-            section.delete()
-            made.push({part: partName, what: part.what, name: of, operation: part.operation, extrude: thickness, expand: -inset,
-                shift: part.shift, rotate: part.rotate, matched: 1, outline: null})
-        } else {
-            a.in(part.raw.name, `${qname}.name`, Object.keys(solids))
-            solid = solids[part.raw.name].translate([0, 0, 0])
-            made.push({part: partName, what: part.what, name: part.raw.name, operation: part.operation, extrude: null, expand: 0,
-                shift: part.shift, rotate: part.rotate, matched: 1, outline: null})
-        }
-
-        solid = place(solid, part.rotate, part.shift)
-        prism.add(part, partHeight, result === null)
-        result = combine(result, solid, part.operation)
+        const built = await PART_KINDS[part.what](part, qname, {wasm, mirrored, sources, solids, units, result})
+        if (!built) continue
+        const {report, solid, height = null, placed = false} = built
+        made.push(record(partName, part, report))
+        // matching nothing, the part adds (or cuts) nothing
+        if (!solid) continue
+        const positioned = placed ? solid : place(solid, part.rotate, part.shift)
+        // a folded part is no prism's (height null)
+        prism.add(part, height, result === null)
+        result = combine(result, positioned, part.operation)
     }
     const height = prism.height()
     let finished = !result ? new wasm.Manifold() : height ? manifold.rebuildPrism(result, height) : result
