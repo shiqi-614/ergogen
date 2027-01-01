@@ -99,10 +99,6 @@ class Cache {
     this._saveToStorage();
   }
 
-  _isExpired(entry) {
-    return entry.expire <= Date.now();
-  }
-
   set(key, value) {
     const entry = {
       value,
@@ -116,51 +112,29 @@ class Cache {
     return this;
   }
 
-  get(key) {
+  // key's entry while it lasts: one that has expired is dropped (and the store written without it)
+  _live(key) {
     const entry = this.store.get(key);
-    if (!entry) return undefined;
-
-    if (this._isExpired(entry)) {
+    if (entry && entry.expire <= Date.now()) {
       this.store.delete(key);
       this._scheduleSave();
       return undefined;
     }
+    return entry;
+  }
 
-    return entry.value;
+  get(key) {
+    return this._live(key)?.value;
   }
 
   has(key) {
-    const entry = this.store.get(key);
-    if (!entry) return false;
-
-    if (this._isExpired(entry)) {
-      this.store.delete(key);
-      this._scheduleSave();
-      return false;
-    }
-
-    return true;
-  }
-
-  clear() {
-    this.store.clear();
-    if (this.isBrowser && this.usePersistent) {
-      localStorage.removeItem(this.storageKey);
-    }
+    return this._live(key) !== undefined;
   }
 
   delete(key) {
     const deleted = this.store.delete(key);
     if (deleted) this._scheduleSave();
     return deleted;
-  }
-
-  size() {
-    return this.store.size;
-  }
-
-  keys() {
-    return Array.from(this.store.keys());
   }
 }
 
