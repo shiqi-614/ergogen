@@ -6,8 +6,11 @@
 //
 // The footprint libraries come from local clones, at their committed HEAD, instead of GitHub (no network, no rate
 // limit, and the same files every run): ERGOCAI_LIB and ERGOCAI_MODULES name the clones, ~/Development/ErgoCaiLib and
-// ~/Development/ErgoCai.modules by default. The ErgoCai config is ergogen-gui's example as committed (ERGOGEN_GUI).
+// ~/Development/ErgoCai.modules by default. The ErgoCai, RowStaggerSplit and ErgoCai Curved configs are ergogen-gui's
+// examples as committed (ERGOGEN_GUI): a run that can't read them fails. Each .kicad_mod and .kicad_pcb of the
+// clones is parsed too (kicad/mod_parser.js), and ErgoCai Curved's wire harness tables are made (harness.js).
 // GOLDEN_STL_DIR=<dir> also writes each config's case STLs there (the last config's win), to look at.
+// ERGOGEN_ENTRY=<file> runs ergogen from that file instead of src/ergogen.js: the bundle (dist/ergogen.js), say.
 
 const fs = require('fs')
 const os = require('os')
@@ -58,15 +61,16 @@ global.localStorage = undefined
 
 // --- the configs ---
 
+// ergogen-gui's examples, by their file: each config is the text of the module's template literal
+const EXAMPLES = ['ErgoCai', 'RowStaggerSplit', 'ErgoCaiCurved']
+
 const configs = () => {
-    const list = []
-    // the example as committed: a change someone is still making to it is not this run's business
-    let ts = null
-    try { ts = execFileSync('git', ['-C', gui, 'show', 'HEAD:src/examples/ErgoCai.ts']).toString() } catch (e) {}
-    if (ts) {
-        const text = ts.slice(ts.indexOf('`') + 1, ts.lastIndexOf('`')).replace(/\\\$/g, '$').replace(/\\`/g, '`')
-        list.push({name: 'ErgoCai', text})
-    }
+    // the examples as committed: a change someone is still making to one is not this run's business
+    const list = EXAMPLES.map(name => {
+        const ts = execFileSync('git', ['-C', gui, 'show', `HEAD:src/examples/${name}.ts`]).toString()
+        // the literal read as JavaScript reads it (its \\, \` and \$)
+        return {name, text: new Function(`return ${ts.slice(ts.indexOf('`'), ts.lastIndexOf('`') + 1)}`)()}
+    })
     const walk = dir => fs.readdirSync(dir, {withFileTypes: true}).forEach(e => {
         const full = path.join(dir, e.name)
         if (e.isDirectory()) walk(full)
@@ -103,8 +107,30 @@ const asTheGuiDoes = text => {
     return {...Object.fromEntries(sections.map(k => [k, {...config[k]}])), is_preview: true, raw: text}
 }
 
-const run = async ({text}) => {
-    const ergogen = require(path.join(root, 'src', 'ergogen.js'))
+// ErgoCai Curved's harness tables: each half's lines led to its carrier's sockets, from their chains' ends and from
+// their nearest boards, each wire leaving its socket's plug where the plug ends (10.3 mm out, 3.25 mm up), with 60 mm
+// of service length; and the lines' chains alone
+const HARNESS = {ErgoCaiCurved: {
+    curved_right: {pa_rows: '^row', pa_cols: '^col'},
+    curved_left: {pa_rows_left: '^row', pa_cols_left: '^col'},
+}}
+const tables = (results, pcbs) => {
+    const {harness, markdown} = require(path.join(root, 'src', 'harness.js'))
+    const made = {}
+    const table = (name, pcb, spec) => {
+        try { made[name] = markdown(pcb, harness(results, pcb, {lines: '^(row|col)', at: '^idc_', ...spec})).split('\n') }
+        catch (e) { made[name] = {failed: String(e && e.message || e)} }
+    }
+    for (const [pcb, leads] of Object.entries(pcbs)) {
+        const exit = Object.fromEntries(Object.keys(leads).map(connector => [connector, [0, 10.3, 3.25]]))
+        for (const lead_from of ['end', 'nearest']) table(`${pcb} ${lead_from}`, pcb, {leads, exit, lead_from, service: 60})
+        table(`${pcb} chains`, pcb, {})
+    }
+    return made
+}
+
+const run = async ({name, text}) => {
+    const ergogen = require(path.join(root, process.env.ERGOGEN_ENTRY || path.join('src', 'ergogen.js')))
     const log = console.log, error = console.error
     console.log = () => {}
     // GOLDEN_VERBOSE=1 keeps what ergogen logs as an error (a footprint it could not place, say)
@@ -118,6 +144,7 @@ const run = async ({text}) => {
                 if (made.stl) fs.writeFileSync(path.join(process.env.GOLDEN_STL_DIR, `${name}.stl`), made.stl)
             }
         }
+        if (HARNESS[name]) results.harness = tables(results, HARNESS[name])
         // what is made, not how it was asked for
         delete results.raw
         delete results.config
@@ -129,6 +156,21 @@ const run = async ({text}) => {
         console.log = log
         console.error = error
     }
+}
+
+// Each .kicad_mod and .kicad_pcb of the clones, as kicad/mod_parser.js reads it: {"<repo>/<file>": the sha of its
+// JSON, in the order the keys are made and with what is undefined kept}
+const libraries = () => {
+    const {parseContent} = require(path.join(root, 'src', 'kicad', 'mod_parser.js'))
+    const json = value => JSON.stringify(value, (key, v) => v === undefined ? '(undefined)' : v)
+    const parsed = {}
+    for (const repo of Object.keys(repos)) {
+        for (const file of git(repo, 'ls-tree', '-r', '--name-only', 'HEAD').toString().split('\n').filter(f => /\.kicad_(mod|pcb)$/.test(f))) {
+            try { parsed[`${repo}/${file}`] = sha(json(parseContent(git(repo, 'show', `HEAD:${file}`).toString()))) }
+            catch (e) { parsed[`${repo}/${file}`] = {failed: String(e && e.message || e)} }
+        }
+    }
+    return parsed
 }
 
 // the first few places two summaries differ
@@ -146,9 +188,9 @@ const main = async () => {
     if (!['--save', '--check'].includes(mode)) throw new Error('usage: node test/golden/run.js --save | --check')
     fs.mkdirSync(snapshots, {recursive: true})
     let differ = 0
-    for (const config of configs()) {
+    for (const config of [...configs(), {name: 'libraries'}]) {
         const file = path.join(snapshots, config.name.replace(/[\/\\]/g, '__') + '.json')
-        const now = await run(config)
+        const now = config.text === undefined ? libraries() : await run(config)
         if (mode === '--save') {
             fs.writeFileSync(file, JSON.stringify(now, null, 1))
             console.log(`saved ${config.name}${now.failed ? ` (fails: ${now.failed.slice(0, 80)})` : ''}`)
