@@ -25,6 +25,7 @@ const curve = require('./curve')
 
 const {normalizeWhat} = require('./kicad/fetcher')
 const {parsePcbContent} = require('./kicad/pcb_extractor')
+const {role, matrixNets} = require('./kicad/matrix')
 const outlines_lib = require('./outlines')
 
 // A point of a module's board (a track's end, a via), in the board's coordinates, from where the module is: KiCad's
@@ -114,19 +115,15 @@ const placeModules = (pcbName, modules, points, units, errors, mirrored) => {
 
 // --- footprints ---
 
-// KicadGen's schematic has a switch and a diode per key (the entries named key..., diode...): their pads' nets come
-// from the matrix, so nets: is for the other footprints
-const SCHEMATIC_PARTS = /^(key|diode)/
-
 // A footprint entry's nets on one point: {pad number: net}, each name a template ({{...}}) over the point's metadata,
-// where {{row_net}} and {{column_net}} are the key's matrix nets as KicadGen's schematic has them (row_net / column_net
-// if the config sets them, else the row's / column's name). A name that comes out empty is an error.
+// where {{row_net}} and {{column_net}} are the key's matrix nets as KicadGen's schematic has them (matrix.js). A name
+// that comes out empty is an error.
 const padNets = (raw, point, path) => {
     if (raw === undefined) return undefined
     a.assert(a.type(raw)() === 'object', `Field "${path}" should be an object of pad numbers and nets!`)
     const meta = point.meta || {}
-    const vals = {...meta, row_net: 'row_net' in meta ? meta.row_net : meta.row_name,
-        column_net: 'column_net' in meta ? meta.column_net : meta.column_name}
+    const {row, column} = matrixNets(meta)
+    const vals = {...meta, row_net: row, column_net: column}
     const nets = {}
     for (const [pad, name] of Object.entries(raw)) {
         a.assert(['string', 'number'].includes(typeof name), `Field "${path}.${pad}" should be a net's name!`)
@@ -138,10 +135,10 @@ const padNets = (raw, point, path) => {
 }
 
 // A footprint entry on each of its where points (adjusted). Each point notes the footprint it carries, for the points'
-// metadata.
+// metadata. A switch's or a diode's entry (matrix.js) takes no nets: (its pads are on the matrix's).
 const placeEntry = (name, config, path, points, units, mirrored) => {
     a.typeCheck(config, path, 'object')
-    a.assert(config.nets === undefined || !SCHEMATIC_PARTS.test(name),
+    a.assert(config.nets === undefined || !role(name),
         `Field "${path}.nets": a switch's and a diode's pads take their nets from the matrix!`)
     const where = filter(config.where, `${path}.where`, points, units)
     const adjust = start => anchor(config.adjust || {}, `${path}.adjust`, points, start)(units)

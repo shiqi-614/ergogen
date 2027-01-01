@@ -23,6 +23,7 @@ const pcbs_preview_lib = require('./pcbs_preview')
 const axios = require('axios')
 const stage_configs = require('./stage_configs')
 const github = require('./kicad/github_fetcher')
+const { role } = require('./kicad/matrix')
 const version = require('../package.json').version
 
 // the config as read, expanded: dotted keys nested, $extends merged, parameters filled in
@@ -117,7 +118,7 @@ const processBasic = async (...args) => hidePrivate(await basic(...args))
 // footprints only (Curved's pogo seat's socket, placed from the stick's point) is no key either: kicadgen found no
 // switch for it and stopped. A pcb with no switch on a point gets them all, as before.
 const pcbPoints = (points, pcb) => {
-    const used = new Set(Object.entries(pcb?.footprints || {}).filter(([key]) => key.startsWith('key'))
+    const used = new Set(Object.entries(pcb?.footprints || {}).filter(([key]) => role(key) === 'SW')
         .map(([, f]) => f.point?.meta?.name).filter(Boolean))
     const own = Object.fromEntries(Object.entries(points).filter(([name]) => used.has(name)))
     return Object.keys(own).length ? own : points

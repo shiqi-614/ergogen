@@ -33,6 +33,7 @@ const m = require('makerjs')
 const yaml = require('js-yaml')
 const curve = require('./curve')
 const sx = require('./kicad/sexpr')
+const {role} = require('./kicad/matrix')
 
 const BOARD = 1.6
 const DEG = 180 / Math.PI
@@ -168,8 +169,8 @@ const harness = exports.harness = (results, pcbName, spec = {}) => {
     // each placed footprint's point: the keys' parts by the references the preview gives them, the others by name
     const pointOf = {}
     for (const [name, fp] of Object.entries(pcb.footprints)) {
-        const role = name.startsWith('key') ? 'SW' : name.startsWith('diode') ? 'D' : null
-        pointOf[role ? role + fp.point.meta.index : name] = fp.point
+        const part = role(name)
+        pointOf[part ? part + fp.point.meta.index : name] = fp.point
     }
     const footprints = readBoard(pcb.preview.kicad_pcb).filter(f => pointOf[f.ref])
     // a pad in 3D: on the board's top or bottom face (a through hole's wire on the bottom), moved by its point's fold

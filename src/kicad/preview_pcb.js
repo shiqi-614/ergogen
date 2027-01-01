@@ -7,11 +7,7 @@ const { parse, serialize, head, str, child } = require('./sexpr')
 const { num, isField, isHidden, placeFootprint, placeholder } = require('./place_footprint')
 const { fetchWhat, normalizeWhat, checkRepo } = require('./fetcher')
 const Cache = require('./cache')
-
-// KicadGen puts one switch SW<index> and one diode D<index> per point into the schematic, taking the
-// last footprint whose name starts with "key" / "diode", and kbplacer places only those. kbplacer
-// places every other footprint under its ergogen name; module footprints keep their module reference.
-const SCHEMATIC_PARTS = [['key', 'SW'], ['diode', 'D']]
+const { role, matrixNets } = require('./matrix')
 
 // A file a footprint's (or a module's) what names, read and parsed once: kept in memory, and dropped like the other
 // caches when its repo changes the file (checkRepo). onError decides what a failed read leaves: a value to keep,
@@ -86,13 +82,12 @@ const loadModuleBoard = cachedRead(new Cache('preview_module_nets', undefined, f
 // KicadGen makes every module a sheet named after it, so the module's local nets get that path
 const sheetNet = (module, name) => name && name.startsWith('/') ? `/${module}${name}` : name
 
-// KicadGen wires each switch and its diode rows to columns (layout2schematic.place_row_to_column), the row and
-// column nets being row_net / column_net if set, else the row / column name (utils.get_zone_row_column_net)
-const matrixPins = (prefix, meta) => {
+// KicadGen wires each switch and its diode rows to columns (layout2schematic.place_row_to_column), on the point's row
+// and column nets (matrix.js)
+const matrixPins = (part, meta) => {
     const link = `Net-(D${meta.index}-A)`
-    const row = 'row_net' in meta ? meta.row_net : meta.row_name
-    const column = 'column_net' in meta ? meta.column_net : meta.column_name
-    return prefix === 'SW'
+    const {row, column} = matrixNets(meta)
+    return part === 'SW'
         ? {'1': [{name: link, pinfunction: '1', pintype: 'passive'}], '2': [{name: row, pinfunction: '2', pintype: 'passive'}]}
         : {'1': [{name: column, pinfunction: 'K', pintype: 'passive'}], '2': [{name: link, pinfunction: 'A', pintype: 'passive'}]}
 }
@@ -108,20 +103,22 @@ const footprintName = (what) => {
     return parts.length > 1 ? parts.slice(-2).join(':') : parts[0]
 }
 
+// The parts as kbplacer places them: of a point's switches and diodes (matrix.js) only the one KicadGen puts into
+// the schematic, under its reference there; every other footprint under its ergogen name; module footprints under
+// their module reference.
 const collectParts = (pcb) => {
     const parts = []
     const entries = Object.entries(pcb.footprints || {})
-    const role = key => SCHEMATIC_PARTS.find(([prefix]) => key.startsWith(prefix))
     const last = {}
     for (const [key, fp] of entries) {
         const r = role(key)
-        if (r) last[`${r[0]}|${fp.point.meta.name}`] = key
+        if (r) last[`${r}|${fp.point.meta.name}`] = key
     }
     for (const [key, fp] of entries) {
         const r = role(key)
-        if (r && last[`${r[0]}|${fp.point.meta.name}`] !== key) continue
+        if (r && last[`${r}|${fp.point.meta.name}`] !== key) continue
         parts.push({what: fp.config.what, point: fp.point, side: fp.config.side,
-            reference: r ? r[1] + fp.point.meta.index : key, pins: r ? matrixPins(r[1], fp.point.meta) : entryPins(fp.nets)})
+            reference: r ? r + fp.point.meta.index : key, pins: r ? matrixPins(r, fp.point.meta) : entryPins(fp.nets)})
     }
     for (const [module, mod] of Object.entries(pcb.modules || {})) {
         for (const [reference, fp] of Object.entries(mod.footprints || {})) {
