@@ -21,6 +21,9 @@ exports.load = () => {
 // segments per full circle: the JSCAD default the case scripts used before
 const SEGMENTS = 32
 
+// A CrossSection grown by `by` (shrunk when it is < 0), round at the corners, a full circle in SEGMENTS
+const offsetRound = exports.offsetRound = (section, by) => section.offset(by, 'Round', 2, SEGMENTS)
+
 const pathPoints = (p) => {
     switch (p.type) {
         case m.pathType.Line:
@@ -80,7 +83,7 @@ const crossSection = (wasm, model) => {
 exports.grow = (wasm, model, by) => {
     const section = crossSection(wasm, model)
     if (!section) return null
-    const grown = section.offset(by, 'Round', 2, SEGMENTS)
+    const grown = offsetRound(section, by)
     const polygons = grown.toPolygons()
     section.delete()
     grown.delete()

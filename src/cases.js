@@ -333,7 +333,7 @@ const floorPart = (part, qname, {wasm, mirrored, sources, solids, units}) => {
     a.assert(footprint, `The case "${of}" (${qname}.name) has nothing to stand on!`)
     let section = footprint.section
     if (inset) {
-        const inner = section.offset(-inset, 'Round', 2, 32)
+        const inner = manifold.offsetRound(section, -inset)
         section.delete()
         section = inner
     }

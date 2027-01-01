@@ -15,8 +15,12 @@
 // high as the walls beside it. Where two keys' walls stand at different outs side by side (a key's own beside the
 // case's), the stretch between them can leave such a slit.
 const curve = require('./curve')
+const {offsetRound} = require('./manifold')
 
 const EPS = 1e-6
+// how near two points of the flat outlines (or a point and an edge) count as one (mm): what the region and the web are
+// simplified by
+const SNAP = 1e-4
 // how far the pieces reach into each other (mm), and the walls' stretches past their ends along the edge (more, so
 // that at a sharp corner they still cross into the next one after reaching OVERLAP into the plates)
 const OVERLAP = 0.01
@@ -72,9 +76,9 @@ const regions = (wasm, plates, web) => {
     rects.forEach(r => r.delete())
     const grown = united.offset(web, 'Miter', 4)
     const closed = grown.offset(-web, 'Miter', 4)
-    const region = closed.simplify(1e-4)
+    const region = closed.simplify(SNAP)
     const gaps = region.subtract(united)
-    const gapsClean = gaps.simplify(1e-4)
+    const gapsClean = gaps.simplify(SNAP)
     for (const s of [united, grown, closed, gaps]) s.delete()
     return {region, gaps: gapsClean}
 }
@@ -92,7 +96,7 @@ const webSolids = (wasm, plates, gaps, thickness) => {
     const polygons = gaps.toPolygons()
     const flatPoints = polygons.flat()
     if (flatPoints.length < 3) return []
-    const triangles = wasm.triangulate(polygons, 1e-6)
+    const triangles = wasm.triangulate(polygons, EPS)
     const owners = flatPoints.map(p => ownerOf(plates, p))
     const solids = []
     for (const tri of triangles) {
@@ -136,13 +140,24 @@ const withPointsOn = (loop, others) => {
         const on = []
         for (const p of others) {
             const t = ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / len2
-            if (t <= 1e-6 || t >= 1 - 1e-6) continue
+            if (t <= EPS || t >= 1 - EPS) continue
             const q = [a[0] + t * d[0], a[1] + t * d[1]]
-            if (Math.hypot(p[0] - q[0], p[1] - q[1]) < 1e-4) on.push({t, p})
+            if (Math.hypot(p[0] - q[0], p[1] - q[1]) < SNAP) on.push({t, p})
         }
         on.sort((x, y) => x.t - y.t).forEach(({p}) => out.push(p))
     })
     return out
+}
+
+// A loop's shoelace sum: twice its signed area, > 0 when it goes counter-clockwise (an outside edge of a region; the
+// clockwise loops are holes in it)
+const shoelace = loop => {
+    let area = 0
+    loop.forEach((p, i) => {
+        const q = loop[(i + 1) % loop.length]
+        area += p[0] * q[1] - q[0] * p[1]
+    })
+    return area
 }
 
 // The walls round the region's outside
@@ -150,14 +165,9 @@ const wallSolids = (wasm, plates, region, gaps, options) => {
     const {plate: thickness, wall, floor} = options
     const gapPoints = gaps.toPolygons().flat()
     const solids = []
-    // the region's outside edges: its counter-clockwise loops (the clockwise ones are holes in it)
+    // the region's outside edges
     for (const raw of region.toPolygons()) {
-        let area = 0
-        raw.forEach((p, i) => {
-            const q = raw[(i + 1) % raw.length]
-            area += p[0] * q[1] - q[0] * p[1]
-        })
-        if (area <= 0) continue
+        if (shoelace(raw) <= 0) continue
         const loop = withPointsOn(raw, gapPoints)
         const normals = cornerNormals(loop)
         const owners = loop.map(p => ownerOf(plates, p))
@@ -223,12 +233,12 @@ const closeGaps = (wasm, solid, close) => {
     const print = exports.footprint(wasm, solid)
     if (!print) return solid
     const {section} = print
-    const grown = section.offset(close, 'Round', 2, 32)
-    const closed = grown.offset(-close, 'Round', 2, 32)
+    const grown = offsetRound(section, close)
+    const closed = offsetRound(grown, -close)
     const added = closed.subtract(section)
     const {min, max} = solid.boundingBox()
     const column = (piece, by) => {
-        const around = piece.offset(by, 'Round', 2, 32)
+        const around = offsetRound(piece, by)
         const prism = around.extrude(max[2] - min[2] + 2)
         const placed = prism.translate([0, 0, min[2] - 1])
         around.delete()
@@ -279,14 +289,7 @@ const withoutSpecks = (wasm, input) => {
 exports.footprint = (wasm, solid) => {
     const {min} = solid.boundingBox()
     const section = solid.project()
-    const outsides = section.toPolygons().filter(loop => {
-        let area = 0
-        loop.forEach((p, i) => {
-            const q = loop[(i + 1) % loop.length]
-            area += p[0] * q[1] - q[0] * p[1]
-        })
-        return area > 0
-    })
+    const outsides = section.toPolygons().filter(loop => shoelace(loop) > 0)
     section.delete()
     if (!outsides.length) return null
     return {section: wasm.CrossSection.ofPolygons(outsides, 'NonZero'), bottom: min[2]}
