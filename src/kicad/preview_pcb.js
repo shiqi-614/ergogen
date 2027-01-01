@@ -216,6 +216,27 @@ const board = exports.board = (items, nets = []) => HEADER
 
 const uuidFor = i => `00000000-0000-4000-8000-${i.toString(16).padStart(12, '0')}`
 
+// The board's nets, numbered in the order they are first asked for (no name is net 0): their names in that order,
+// and code(name), a name's number
+const netCodes = () => {
+    const names = []
+    const codes = new Map()
+    const code = name => {
+        if (!name) return 0
+        if (!codes.has(name)) codes.set(name, names.push(name))
+        return codes.get(name)
+    }
+    return {names, code}
+}
+
+// A module footprint's pins as the module's board has them (read: readModuleBoard's, if it was read), on the nets of
+// the module's sheet
+const modulePins = (read, part) => {
+    const own = read?.pins[part.reference] || {}
+    return Object.fromEntries(Object.entries(own).map(([number, list]) =>
+        [number, list.map(pin => ({...pin, name: sheetNet(part.module, pin.name)}))]))
+}
+
 // `pcb` is one entry of pcbs.js's output: {footprints, modules, outlines}
 exports.build = async (pcb) => {
     const parts = collectParts(pcb)
@@ -227,21 +248,10 @@ exports.build = async (pcb) => {
     await Promise.all(Object.entries(pcb.modules || {}).map(([module, mod]) => loadModuleBoard(mod.config && mod.config.what)
         .then(read => { moduleBoards[module] = read })
         .catch(error => console.error(`Preview board: cannot read the board of module ${module}:`, error.message))))
-    const netNames = []
-    const codes = new Map()
-    const code = name => {
-        if (!name) return 0
-        if (!codes.has(name)) codes.set(name, netNames.push(name))
-        return codes.get(name)
-    }
+    const {names: netNames, code} = netCodes()
     const items = parts.map((part, i) => {
         const name = footprintName(part.what)
-        let pins = part.pins
-        if (part.module) {
-            const own = moduleBoards[part.module]?.pins[part.reference] || {}
-            pins = Object.fromEntries(Object.entries(own).map(([number, list]) =>
-                [number, list.map(pin => ({...pin, name: sheetNet(part.module, pin.name)}))]))
-        }
+        const pins = part.module ? modulePins(moduleBoards[part.module], part) : part.pins
         return placeFootprint(mods[i] || placeholder(name), {
             name,
             x: part.point.x,
